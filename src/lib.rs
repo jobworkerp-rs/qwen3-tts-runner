@@ -1,3 +1,5 @@
+pub mod proto_types;
+pub mod tts;
 pub mod wav_util;
 
 use anyhow::{anyhow, Result};
@@ -5,7 +7,6 @@ use jobworkerp_client::{
     jobworkerp::data::{MethodJsonSchema, MethodSchema, StreamingOutputType},
     plugins::MultiMethodPluginRunner,
 };
-use prost::Message;
 use std::{
     alloc::System,
     collections::HashMap,
@@ -17,9 +18,9 @@ use std::{
     thread::JoinHandle,
 };
 
-use qwen3_tts::{Language, Qwen3TTS, Speaker, SynthesisOptions};
+use qwen3_tts::Qwen3TTS;
 
-use crate::wav_util::{audio_buffer_to_wav_bytes, wav_bytes_to_audio_buffer};
+use crate::proto_types::*;
 
 /// Wrapper to send raw pointer across thread boundary.
 /// SAFETY: Caller must guarantee the pointed-to data outlives the thread
@@ -34,14 +35,6 @@ impl SendPtr {
 }
 
 unsafe impl Send for SendPtr {}
-
-// Protobuf generated types
-include!(concat!(env!("OUT_DIR"), "/qwen3_tts.rs"));
-
-// Method name constants
-const METHOD_PRESET_VOICE: &str = "preset_voice";
-const METHOD_VOICE_CLONE: &str = "voice_clone";
-const METHOD_VOICE_DESIGN: &str = "voice_design";
 
 #[global_allocator]
 static ALLOCATOR: System = System;
@@ -83,182 +76,6 @@ impl Qwen3TtsRunnerPlugin {
             let _ = handle.join();
         }
     }
-
-    fn build_synthesis_options(
-        temperature: Option<f32>,
-        top_k: Option<u32>,
-        top_p: Option<f32>,
-        seed: Option<u64>,
-        chunk_frames: usize,
-    ) -> SynthesisOptions {
-        let mut opts = SynthesisOptions::default();
-        if let Some(t) = temperature {
-            opts.temperature = t as f64;
-        }
-        if let Some(k) = top_k {
-            opts.top_k = k as usize;
-        }
-        if let Some(p) = top_p {
-            opts.top_p = p as f64;
-        }
-        opts.seed = seed;
-        opts.chunk_frames = chunk_frames;
-        opts
-    }
-
-    fn encode_tts_result(wav_bytes: &[u8], sample_rate: u32, duration_ms: u64) -> Vec<u8> {
-        let result = TtsResult {
-            audio_data: wav_bytes.to_vec(),
-            sample_rate,
-            duration_ms,
-        };
-        result.encode_to_vec()
-    }
-
-    fn run_preset_voice(&self, arg: Vec<u8>) -> Result<Vec<u8>> {
-        let model = self
-            .model
-            .as_ref()
-            .ok_or_else(|| anyhow!("Model is not loaded"))?;
-
-        if !model.supports_preset_speakers() {
-            anyhow::bail!(
-                "Loaded model does not support preset speakers. Use a CustomVoice model."
-            );
-        }
-
-        let args = PresetVoiceArgs::decode(arg.as_slice())
-            .map_err(|e| anyhow!("Failed to decode PresetVoiceArgs: {}", e))?;
-
-        if args.text.is_empty() {
-            anyhow::bail!("Text must not be empty");
-        }
-
-        let speaker: Speaker = args
-            .speaker
-            .as_deref()
-            .unwrap_or("Ryan")
-            .parse()
-            .map_err(|e: anyhow::Error| anyhow!("{}", e))?;
-        let language: Language = args
-            .language
-            .as_deref()
-            .unwrap_or("English")
-            .parse()
-            .map_err(|e: anyhow::Error| anyhow!("{}", e))?;
-
-        let options = Self::build_synthesis_options(
-            args.temperature,
-            args.top_k,
-            args.top_p,
-            args.seed,
-            self.chunk_frames,
-        );
-
-        let audio = model.synthesize_with_voice(&args.text, speaker, language, Some(options))?;
-        let duration_ms = (audio.samples.len() as f64 / audio.sample_rate as f64 * 1000.0) as u64;
-        let wav_bytes = audio_buffer_to_wav_bytes(&audio)?;
-        Ok(Self::encode_tts_result(
-            &wav_bytes,
-            audio.sample_rate,
-            duration_ms,
-        ))
-    }
-
-    fn run_voice_clone(&self, arg: Vec<u8>) -> Result<Vec<u8>> {
-        let model = self
-            .model
-            .as_ref()
-            .ok_or_else(|| anyhow!("Model is not loaded"))?;
-
-        if !model.supports_voice_cloning() {
-            anyhow::bail!("Loaded model does not support voice cloning. Use a Base model.");
-        }
-
-        let args = VoiceCloneArgs::decode(arg.as_slice())
-            .map_err(|e| anyhow!("Failed to decode VoiceCloneArgs: {}", e))?;
-
-        if args.text.is_empty() {
-            anyhow::bail!("Text must not be empty");
-        }
-        if args.ref_audio.is_empty() {
-            anyhow::bail!("Reference audio must not be empty");
-        }
-
-        let language: Language = args
-            .language
-            .as_deref()
-            .unwrap_or("English")
-            .parse()
-            .map_err(|e: anyhow::Error| anyhow!("{}", e))?;
-
-        let ref_audio = wav_bytes_to_audio_buffer(&args.ref_audio)?;
-        let ref_text = args.ref_text.as_deref();
-        let prompt = model.create_voice_clone_prompt(&ref_audio, ref_text)?;
-
-        let options = Self::build_synthesis_options(
-            args.temperature,
-            args.top_k,
-            args.top_p,
-            args.seed,
-            self.chunk_frames,
-        );
-
-        let audio = model.synthesize_voice_clone(&args.text, &prompt, language, Some(options))?;
-        let duration_ms = (audio.samples.len() as f64 / audio.sample_rate as f64 * 1000.0) as u64;
-        let wav_bytes = audio_buffer_to_wav_bytes(&audio)?;
-        Ok(Self::encode_tts_result(
-            &wav_bytes,
-            audio.sample_rate,
-            duration_ms,
-        ))
-    }
-
-    fn run_voice_design(&self, arg: Vec<u8>) -> Result<Vec<u8>> {
-        let model = self
-            .model
-            .as_ref()
-            .ok_or_else(|| anyhow!("Model is not loaded"))?;
-
-        if !model.supports_voice_design() {
-            anyhow::bail!("Loaded model does not support voice design. Use a VoiceDesign model.");
-        }
-
-        let args = VoiceDesignArgs::decode(arg.as_slice())
-            .map_err(|e| anyhow!("Failed to decode VoiceDesignArgs: {}", e))?;
-
-        if args.text.is_empty() {
-            anyhow::bail!("Text must not be empty");
-        }
-        if args.instruct.is_empty() {
-            anyhow::bail!("Instruct text must not be empty");
-        }
-
-        let language: Language = args
-            .language
-            .as_deref()
-            .unwrap_or("English")
-            .parse()
-            .map_err(|e: anyhow::Error| anyhow!("{}", e))?;
-
-        let options = Self::build_synthesis_options(
-            args.temperature,
-            args.top_k,
-            args.top_p,
-            args.seed,
-            self.chunk_frames,
-        );
-
-        let audio =
-            model.synthesize_voice_design(&args.text, &args.instruct, language, Some(options))?;
-        let duration_ms = (audio.samples.len() as f64 / audio.sample_rate as f64 * 1000.0) as u64;
-        let wav_bytes = audio_buffer_to_wav_bytes(&audio)?;
-        Ok(Self::encode_tts_result(
-            &wav_bytes,
-            audio.sample_rate,
-            duration_ms,
-        ))
-    }
 }
 
 impl Default for Qwen3TtsRunnerPlugin {
@@ -277,6 +94,7 @@ impl MultiMethodPluginRunner for Qwen3TtsRunnerPlugin {
     }
 
     fn load(&mut self, settings: Vec<u8>) -> Result<()> {
+        use prost::Message;
         let settings = Qwen3TtsRunnerSettings::decode(settings.as_slice())
             .map_err(|e| anyhow!("Failed to decode Qwen3TtsRunnerSettings: {}", e))?;
 
@@ -304,10 +122,24 @@ impl MultiMethodPluginRunner for Qwen3TtsRunnerPlugin {
         using: Option<&str>,
     ) -> (Result<Vec<u8>>, HashMap<String, String>) {
         let method = using.unwrap_or(METHOD_PRESET_VOICE);
+        let chunk_frames = self.chunk_frames;
+
         let result = match method {
-            METHOD_PRESET_VOICE => self.run_preset_voice(arg),
-            METHOD_VOICE_CLONE => self.run_voice_clone(arg),
-            METHOD_VOICE_DESIGN => self.run_voice_design(arg),
+            METHOD_PRESET_VOICE | METHOD_VOICE_CLONE | METHOD_VOICE_DESIGN => {
+                let model = match self.model.as_ref() {
+                    Some(m) => m,
+                    None => return (Err(anyhow!("Model is not loaded")), metadata),
+                };
+                match method {
+                    METHOD_PRESET_VOICE => tts::parse_preset_voice_args(&arg, chunk_frames)
+                        .and_then(|req| tts::run_preset_voice(model, &req)),
+                    METHOD_VOICE_CLONE => tts::parse_voice_clone_args(&arg, chunk_frames)
+                        .and_then(|req| tts::run_voice_clone(model, &req)),
+                    METHOD_VOICE_DESIGN => tts::parse_voice_design_args(&arg, chunk_frames)
+                        .and_then(|req| tts::run_voice_design(model, &req)),
+                    _ => unreachable!(),
+                }
+            }
             _ => Err(anyhow!(
                 "Unknown method: '{}'. Available methods: {}, {}, {}",
                 method,
@@ -344,53 +176,23 @@ impl MultiMethodPluginRunner for Qwen3TtsRunnerPlugin {
 
         match method {
             METHOD_PRESET_VOICE => {
-                let args = PresetVoiceArgs::decode(arg.as_slice())
-                    .map_err(|e| anyhow!("Failed to decode PresetVoiceArgs: {}", e))?;
-
-                if args.text.is_empty() {
-                    anyhow::bail!("Text must not be empty");
-                }
-
-                let speaker: Speaker = args
-                    .speaker
-                    .as_deref()
-                    .unwrap_or("Ryan")
-                    .parse()
-                    .map_err(|e: anyhow::Error| anyhow!("{}", e))?;
-                let language: Language = args
-                    .language
-                    .as_deref()
-                    .unwrap_or("English")
-                    .parse()
-                    .map_err(|e: anyhow::Error| anyhow!("{}", e))?;
-                let options = Self::build_synthesis_options(
-                    args.temperature,
-                    args.top_k,
-                    args.top_p,
-                    args.seed,
-                    chunk_frames,
-                );
-                let text = args.text;
+                let req = tts::parse_preset_voice_args(&arg, chunk_frames)?;
                 let send_ptr = SendPtr(model_ptr as usize);
 
                 let handle = std::thread::spawn(move || {
                     let model = unsafe { send_ptr.as_ref() };
-                    match model.synthesize_streaming(&text, speaker, language, options) {
+                    match model.synthesize_streaming(
+                        &req.text,
+                        req.speaker,
+                        req.language,
+                        req.options,
+                    ) {
                         Ok(session) => {
                             for chunk_result in session {
                                 match chunk_result {
                                     Ok(audio) => {
-                                        let duration_ms = (audio.samples.len() as f64
-                                            / audio.sample_rate as f64
-                                            * 1000.0)
-                                            as u64;
-                                        match audio_buffer_to_wav_bytes(&audio) {
-                                            Ok(wav_bytes) => {
-                                                let encoded = Qwen3TtsRunnerPlugin::encode_tts_result(
-                                                    &wav_bytes,
-                                                    audio.sample_rate,
-                                                    duration_ms,
-                                                );
+                                        match tts::encode_tts_result(&audio) {
+                                            Ok(encoded) => {
                                                 if tx.send(Some(encoded)).is_err() {
                                                     break;
                                                 }
@@ -423,50 +225,14 @@ impl MultiMethodPluginRunner for Qwen3TtsRunnerPlugin {
             }
 
             METHOD_VOICE_CLONE => {
-                let args = VoiceCloneArgs::decode(arg.as_slice())
-                    .map_err(|e| anyhow!("Failed to decode VoiceCloneArgs: {}", e))?;
-
-                if args.text.is_empty() {
-                    anyhow::bail!("Text must not be empty");
-                }
-                if args.ref_audio.is_empty() {
-                    anyhow::bail!("Reference audio must not be empty");
-                }
-
-                let language: Language = args
-                    .language
-                    .as_deref()
-                    .unwrap_or("English")
-                    .parse()
-                    .map_err(|e: anyhow::Error| anyhow!("{}", e))?;
-                let ref_audio = wav_bytes_to_audio_buffer(&args.ref_audio)?;
-                let prompt = model.create_voice_clone_prompt(&ref_audio, args.ref_text.as_deref())?;
-                let options = Self::build_synthesis_options(
-                    args.temperature,
-                    args.top_k,
-                    args.top_p,
-                    args.seed,
-                    chunk_frames,
-                );
-                let text = args.text;
+                let req = tts::parse_voice_clone_args(&arg, chunk_frames)?;
                 let send_ptr = SendPtr(model_ptr as usize);
 
                 let handle = std::thread::spawn(move || {
                     let model = unsafe { send_ptr.as_ref() };
-                    match model.synthesize_voice_clone(&text, &prompt, language, Some(options)) {
-                        Ok(audio) => {
-                            let duration_ms = (audio.samples.len() as f64
-                                / audio.sample_rate as f64
-                                * 1000.0)
-                                as u64;
-                            if let Ok(wav_bytes) = audio_buffer_to_wav_bytes(&audio) {
-                                let encoded = Qwen3TtsRunnerPlugin::encode_tts_result(
-                                    &wav_bytes,
-                                    audio.sample_rate,
-                                    duration_ms,
-                                );
-                                let _ = tx.send(Some(encoded));
-                            }
+                    match tts::run_voice_clone(model, &req) {
+                        Ok(encoded) => {
+                            let _ = tx.send(Some(encoded));
                         }
                         Err(e) => tracing::error!("Voice clone error: {}", e),
                     }
@@ -478,49 +244,14 @@ impl MultiMethodPluginRunner for Qwen3TtsRunnerPlugin {
             }
 
             METHOD_VOICE_DESIGN => {
-                let args = VoiceDesignArgs::decode(arg.as_slice())
-                    .map_err(|e| anyhow!("Failed to decode VoiceDesignArgs: {}", e))?;
-
-                if args.text.is_empty() {
-                    anyhow::bail!("Text must not be empty");
-                }
-                if args.instruct.is_empty() {
-                    anyhow::bail!("Instruct text must not be empty");
-                }
-
-                let language: Language = args
-                    .language
-                    .as_deref()
-                    .unwrap_or("English")
-                    .parse()
-                    .map_err(|e: anyhow::Error| anyhow!("{}", e))?;
-                let options = Self::build_synthesis_options(
-                    args.temperature,
-                    args.top_k,
-                    args.top_p,
-                    args.seed,
-                    chunk_frames,
-                );
-                let text = args.text;
-                let instruct = args.instruct;
+                let req = tts::parse_voice_design_args(&arg, chunk_frames)?;
                 let send_ptr = SendPtr(model_ptr as usize);
 
                 let handle = std::thread::spawn(move || {
                     let model = unsafe { send_ptr.as_ref() };
-                    match model.synthesize_voice_design(&text, &instruct, language, Some(options)) {
-                        Ok(audio) => {
-                            let duration_ms = (audio.samples.len() as f64
-                                / audio.sample_rate as f64
-                                * 1000.0)
-                                as u64;
-                            if let Ok(wav_bytes) = audio_buffer_to_wav_bytes(&audio) {
-                                let encoded = Qwen3TtsRunnerPlugin::encode_tts_result(
-                                    &wav_bytes,
-                                    audio.sample_rate,
-                                    duration_ms,
-                                );
-                                let _ = tx.send(Some(encoded));
-                            }
+                    match tts::run_voice_design(model, &req) {
+                        Ok(encoded) => {
+                            let _ = tx.send(Some(encoded));
                         }
                         Err(e) => tracing::error!("Voice design error: {}", e),
                     }
@@ -763,176 +494,6 @@ mod tests {
         assert!(!plugin.is_canceled());
         assert!(plugin.cancel());
         assert!(plugin.is_canceled());
-    }
-
-    #[test]
-    fn test_protobuf_roundtrip_preset_voice_args() {
-        let args = PresetVoiceArgs {
-            text: "Hello world".to_string(),
-            speaker: Some("Ryan".to_string()),
-            language: Some("English".to_string()),
-            temperature: Some(0.8),
-            top_k: Some(30),
-            top_p: Some(0.95),
-            seed: Some(42),
-        };
-        let encoded = args.encode_to_vec();
-        let decoded = PresetVoiceArgs::decode(encoded.as_slice()).unwrap();
-        assert_eq!(decoded.text, "Hello world");
-        assert_eq!(decoded.speaker.as_deref(), Some("Ryan"));
-        assert_eq!(decoded.language.as_deref(), Some("English"));
-        assert_eq!(decoded.temperature, Some(0.8));
-        assert_eq!(decoded.top_k, Some(30));
-        assert_eq!(decoded.top_p, Some(0.95));
-        assert_eq!(decoded.seed, Some(42));
-    }
-
-    #[test]
-    fn test_protobuf_roundtrip_voice_clone_args() {
-        let args = VoiceCloneArgs {
-            text: "Clone this".to_string(),
-            ref_audio: vec![1, 2, 3, 4],
-            ref_text: Some("Reference text".to_string()),
-            language: Some("Japanese".to_string()),
-            temperature: None,
-            top_k: None,
-            top_p: None,
-            seed: None,
-        };
-        let encoded = args.encode_to_vec();
-        let decoded = VoiceCloneArgs::decode(encoded.as_slice()).unwrap();
-        assert_eq!(decoded.text, "Clone this");
-        assert_eq!(decoded.ref_audio, vec![1, 2, 3, 4]);
-        assert_eq!(decoded.ref_text.as_deref(), Some("Reference text"));
-        assert_eq!(decoded.language.as_deref(), Some("Japanese"));
-    }
-
-    #[test]
-    fn test_protobuf_roundtrip_voice_design_args() {
-        let args = VoiceDesignArgs {
-            text: "Design test".to_string(),
-            instruct: "A cheerful young female voice".to_string(),
-            language: Some("English".to_string()),
-            temperature: Some(0.7),
-            top_k: None,
-            top_p: None,
-            seed: Some(123),
-        };
-        let encoded = args.encode_to_vec();
-        let decoded = VoiceDesignArgs::decode(encoded.as_slice()).unwrap();
-        assert_eq!(decoded.text, "Design test");
-        assert_eq!(decoded.instruct, "A cheerful young female voice");
-        assert_eq!(decoded.seed, Some(123));
-    }
-
-    #[test]
-    fn test_protobuf_roundtrip_tts_result() {
-        let result = TtsResult {
-            audio_data: vec![0, 1, 2, 3],
-            sample_rate: 24000,
-            duration_ms: 1500,
-        };
-        let encoded = result.encode_to_vec();
-        let decoded = TtsResult::decode(encoded.as_slice()).unwrap();
-        assert_eq!(decoded.audio_data, vec![0, 1, 2, 3]);
-        assert_eq!(decoded.sample_rate, 24000);
-        assert_eq!(decoded.duration_ms, 1500);
-    }
-
-    #[test]
-    fn test_protobuf_roundtrip_settings() {
-        let settings = Qwen3TtsRunnerSettings {
-            model_path: "/path/to/model".to_string(),
-            device: Some("cuda".to_string()),
-            chunk_frames: Some(20),
-        };
-        let encoded = settings.encode_to_vec();
-        let decoded = Qwen3TtsRunnerSettings::decode(encoded.as_slice()).unwrap();
-        assert_eq!(decoded.model_path, "/path/to/model");
-        assert_eq!(decoded.device.as_deref(), Some("cuda"));
-        assert_eq!(decoded.chunk_frames, Some(20));
-    }
-
-    #[test]
-    fn test_speaker_parse() {
-        for name in [
-            "Ryan", "Serena", "Vivian", "Aiden", "UncleFu", "OnoAnna", "Sohee", "Eric", "Dylan",
-        ] {
-            assert!(
-                name.parse::<Speaker>().is_ok(),
-                "Failed to parse speaker: {}",
-                name
-            );
-        }
-        // Case-insensitive
-        assert!("ryan".parse::<Speaker>().is_ok());
-        assert!("RYAN".parse::<Speaker>().is_ok());
-        // Invalid
-        assert!("InvalidSpeaker".parse::<Speaker>().is_err());
-    }
-
-    #[test]
-    fn test_language_parse() {
-        for name in [
-            "English",
-            "Chinese",
-            "Japanese",
-            "Korean",
-            "German",
-            "French",
-            "Russian",
-            "Portuguese",
-            "Spanish",
-            "Italian",
-        ] {
-            assert!(
-                name.parse::<Language>().is_ok(),
-                "Failed to parse language: {}",
-                name
-            );
-        }
-        // Short codes
-        assert!("en".parse::<Language>().is_ok());
-        assert!("ja".parse::<Language>().is_ok());
-        // Invalid
-        assert!("InvalidLanguage".parse::<Language>().is_err());
-    }
-
-    #[test]
-    fn test_build_synthesis_options_defaults() {
-        let opts = Qwen3TtsRunnerPlugin::build_synthesis_options(None, None, None, None, 10);
-        let default_opts = SynthesisOptions::default();
-        assert_eq!(opts.temperature, default_opts.temperature);
-        assert_eq!(opts.top_k, default_opts.top_k);
-        assert_eq!(opts.top_p, default_opts.top_p);
-        assert_eq!(opts.seed, None);
-        assert_eq!(opts.chunk_frames, 10);
-    }
-
-    #[test]
-    fn test_build_synthesis_options_custom() {
-        let opts = Qwen3TtsRunnerPlugin::build_synthesis_options(
-            Some(0.7),
-            Some(30),
-            Some(0.85),
-            Some(42),
-            20,
-        );
-        assert!((opts.temperature - 0.7).abs() < 1e-6);
-        assert_eq!(opts.top_k, 30);
-        assert!((opts.top_p - 0.85).abs() < 1e-4);
-        assert_eq!(opts.seed, Some(42));
-        assert_eq!(opts.chunk_frames, 20);
-    }
-
-    #[test]
-    fn test_encode_tts_result() {
-        let wav_bytes = vec![1, 2, 3, 4];
-        let encoded = Qwen3TtsRunnerPlugin::encode_tts_result(&wav_bytes, 24000, 1000);
-        let decoded = TtsResult::decode(encoded.as_slice()).unwrap();
-        assert_eq!(decoded.audio_data, wav_bytes);
-        assert_eq!(decoded.sample_rate, 24000);
-        assert_eq!(decoded.duration_ms, 1000);
     }
 
     #[test]
