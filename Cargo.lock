@@ -3018,6 +3018,7 @@ name = "qwen3-tts-runner"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "clap",
  "hound",
  "jobworkerp-client",
  "prost",
@@ -3027,6 +3028,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

@@ -6,11 +6,17 @@ edition = "2024"
 [lib]
 crate-type = ["cdylib", "lib"]
 
+[[bin]]
+name = "tts_cli"
+path = "src/bin/tts_cli.rs"
+required-features = ["cli"]
+
 [features]
 default = ["cpu"]
 cpu = ["qwen3-tts/cpu"]
 cuda = ["qwen3-tts/cuda"]
 metal = ["qwen3-tts/metal"]
+cli = []
 
 [dependencies]
 jobworkerp-client = { git = "https://github.com/sutr-app/jobworkerp-client-rs.git", branch = "main" }
@@ -22,6 +28,8 @@ serde_json = "1"
 schemars = "1.0.2"
 tracing = "0.1"
 hound = "3.5"
+clap = { version = "4", features = ["derive"] }
+tracing-subscriber = "0.3"
 
 [build-dependencies]
 prost-build = "0.14"

@@ -8,7 +8,6 @@ use jobworkerp_client::{
     plugins::MultiMethodPluginRunner,
 };
 use std::{
-    alloc::System,
     collections::HashMap,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -17,6 +16,9 @@ use std::{
     },
     thread::JoinHandle,
 };
+
+#[cfg(not(feature = "cli"))]
+use std::alloc::System;
 
 use qwen3_tts::Qwen3TTS;
 
@@ -36,6 +38,7 @@ impl SendPtr {
 
 unsafe impl Send for SendPtr {}
 
+#[cfg(not(feature = "cli"))]
 #[global_allocator]
 static ALLOCATOR: System = System;
 
