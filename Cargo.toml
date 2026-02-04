@@ -1,0 +1,27 @@
+[package]
+name = "qwen3-tts-runner"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+crate-type = ["cdylib", "lib"]
+
+[features]
+default = ["cpu"]
+cpu = ["qwen3-tts/cpu"]
+cuda = ["qwen3-tts/cuda"]
+metal = ["qwen3-tts/metal"]
+
+[dependencies]
+jobworkerp-client = { git = "https://github.com/sutr-app/jobworkerp-client-rs.git", branch = "main" }
+qwen3-tts = { path = "../../qwen3-tts-rs" }
+prost = "0.14"
+anyhow = "1.0"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+schemars = "1.0.2"
+tracing = "0.1"
+hound = "3.5"
+
+[build-dependencies]
+prost-build = "0.14"
