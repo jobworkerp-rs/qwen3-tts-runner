@@ -1,0 +1,13 @@
+syntax = "proto3";
+package qwen3_tts;
+
+message VoiceCloneArgs {
+  string text = 1;
+  bytes ref_audio = 2;
+  optional string ref_text = 3;
+  optional string language = 4;
+  optional float temperature = 5;
+  optional uint32 top_k = 6;
+  optional float top_p = 7;
+  optional uint64 seed = 8;
+}

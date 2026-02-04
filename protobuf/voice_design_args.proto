@@ -1,0 +1,12 @@
+syntax = "proto3";
+package qwen3_tts;
+
+message VoiceDesignArgs {
+  string text = 1;
+  string instruct = 2;
+  optional string language = 3;
+  optional float temperature = 4;
+  optional uint32 top_k = 5;
+  optional float top_p = 6;
+  optional uint64 seed = 7;
+}

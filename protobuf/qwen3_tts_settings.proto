@@ -1,0 +1,8 @@
+syntax = "proto3";
+package qwen3_tts;
+
+message Qwen3TtsRunnerSettings {
+  string model_path = 1;
+  optional string device = 2;
+  optional uint32 chunk_frames = 3;
+}

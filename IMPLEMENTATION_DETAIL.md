@@ -23,7 +23,7 @@ metal = ["qwen3-tts/metal"]
 
 [dependencies]
 jobworkerp-client = { git = "https://github.com/sutr-app/jobworkerp-client-rs.git", branch = "main" }
-qwen3-tts = { path = "../../../qwen3-tts-rs" }
+qwen3-tts = { path = "../../qwen3-tts-rs" }
 prost = "0.14"
 anyhow = "1.0"
 serde = { version = "1", features = ["derive"] }
