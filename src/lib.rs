@@ -24,7 +24,7 @@ use qwen3_tts::Qwen3TTS;
 
 use crate::proto_types::*;
 
-type StreamReceiver = Arc<Mutex<Option<Receiver<Option<Vec<u8>>>>>>;
+type StreamReceiver = Mutex<Option<Receiver<Option<Vec<u8>>>>>;
 
 /// Safe Send+Sync wrapper for Qwen3TTS.
 ///
@@ -33,6 +33,9 @@ type StreamReceiver = Arc<Mutex<Option<Receiver<Option<Vec<u8>>>>>>;
 /// invariants enforced by MultiMethodPluginRunner's &mut self contract:
 /// - No concurrent access: all trait methods take &mut self (exclusive borrow)
 /// - The RefCell is only accessed through &self methods on a single thread at a time
+/// - During streaming (begin_stream → receive_stream/cancel), the &mut self borrow
+///   prevents run() from being called, ensuring the spawned thread has exclusive
+///   model access via its Arc<SyncModel> clone
 struct SyncModel(Qwen3TTS);
 
 // SAFETY: see SyncModel doc comment above
@@ -78,7 +81,7 @@ impl Qwen3TtsRunnerPlugin {
             model: None,
             chunk_frames: 10,
             canceled: Arc::new(AtomicBool::new(false)),
-            stream_receiver: Arc::new(Mutex::new(None)),
+            stream_receiver: Mutex::new(None),
             stream_thread: None,
         }
     }
@@ -227,7 +230,7 @@ impl MultiMethodPluginRunner for Qwen3TtsRunnerPlugin {
                     let _ = tx.send(None);
                 });
 
-                *self.stream_receiver.lock().unwrap() = Some(rx);
+                *self.stream_receiver.lock().unwrap_or_else(|e| e.into_inner()) = Some(rx);
                 self.stream_thread = Some(handle);
             }
 
@@ -248,7 +251,7 @@ impl MultiMethodPluginRunner for Qwen3TtsRunnerPlugin {
                     let _ = tx.send(None);
                 });
 
-                *self.stream_receiver.lock().unwrap() = Some(rx);
+                *self.stream_receiver.lock().unwrap_or_else(|e| e.into_inner()) = Some(rx);
                 self.stream_thread = Some(handle);
             }
 
@@ -265,7 +268,7 @@ impl MultiMethodPluginRunner for Qwen3TtsRunnerPlugin {
                     let _ = tx.send(None);
                 });
 
-                *self.stream_receiver.lock().unwrap() = Some(rx);
+                *self.stream_receiver.lock().unwrap_or_else(|e| e.into_inner()) = Some(rx);
                 self.stream_thread = Some(handle);
             }
 
@@ -284,22 +287,24 @@ impl MultiMethodPluginRunner for Qwen3TtsRunnerPlugin {
     }
 
     fn receive_stream(&mut self) -> Result<Option<Vec<u8>>> {
-        let rx_guard = self.stream_receiver.lock().unwrap();
-        match rx_guard.as_ref() {
-            Some(rx) => match rx.recv() {
-                Ok(Some(data)) => Ok(Some(data)),
-                Ok(None) => {
-                    drop(rx_guard);
-                    self.cleanup_stream();
-                    Ok(None)
-                }
-                Err(_) => {
-                    drop(rx_guard);
-                    self.cleanup_stream();
-                    Ok(None)
-                }
-            },
-            None => Ok(None),
+        let rx = {
+            let mut guard = self.stream_receiver.lock().unwrap_or_else(|e| e.into_inner());
+            match guard.take() {
+                Some(rx) => rx,
+                None => return Ok(None),
+            }
+        };
+        // Mutex is released here — no deadlock risk during blocking recv
+        match rx.recv() {
+            Ok(Some(data)) => {
+                *self.stream_receiver.lock().unwrap_or_else(|e| e.into_inner()) = Some(rx);
+                Ok(Some(data))
+            }
+            Ok(None) | Err(_) => {
+                drop(rx);
+                self.cleanup_stream();
+                Ok(None)
+            }
         }
     }
 
