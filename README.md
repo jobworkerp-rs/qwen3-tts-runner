@@ -58,11 +58,39 @@ The build produces a shared library (`libqwen3_tts_runner.so` / `.dylib`) that J
 | `top_p` | float | No | Nucleus sampling (default: 0.9) |
 | `seed` | uint64 | No | Seed for reproducibility |
 
-**Available speakers:** Serena, Vivian, UncleFu, Ryan, Aiden, OnoAnna, Sohee, Eric, Dylan
+**Available speakers (CustomVoice model only):**
 
-**Available languages:** English, Chinese, Japanese, Korean, German, French, Russian, Portuguese, Spanish, Italian
+| Speaker | Gender | Characteristics |
+|---|---|---|
+| `Ryan` | Male | Default speaker, balanced tone |
+| `Serena` | Female | Clear, professional |
+| `Vivian` | Female | Soft, friendly |
+| `UncleFu` | Male | Deep, mature |
+| `Aiden` | Male | Young, energetic |
+| `OnoAnna` | Female | Bright, expressive (Japanese focused) |
+| `Sohee` | Female | Soft, melodic (Korean focused) |
+| `Eric` | Male | Deep, resonant |
+| `Dylan` | Male | Calm, steady |
+
+**Available languages:**
+
+| Language | Code |
+|---|---|
+| English | `English` |
+| Chinese | `Chinese` |
+| Japanese | `Japanese` |
+| Korean | `Korean` |
+| German | `German` |
+| French | `French` |
+| Russian | `Russian` |
+| Portuguese | `Portuguese` |
+| Spanish | `Spanish` |
+| Italian | `Italian` |
 
 #### `voice_clone` — Voice Cloning
+
+> [!IMPORTANT]
+> Requires a **Base** model variant (e.g., `qwen3-tts-0.6b-base` or `qwen3-tts-1.7b-base`).
 
 | Field | Type | Required | Description |
 |---|---|---|---|
@@ -76,6 +104,9 @@ The build produces a shared library (`libqwen3_tts_runner.so` / `.dylib`) that J
 | `seed` | uint64 | No | Seed for reproducibility |
 
 #### `voice_design` — Voice Design from Text Description
+
+> [!IMPORTANT]
+> Requires the **VoiceDesign** model variant (e.g., `qwen3-tts-1.7b-voice-design`).
 
 | Field | Type | Required | Description |
 |---|---|---|---|
@@ -162,15 +193,15 @@ qwen3-tts-runner/
 
 ## Model Variants
 
-Each method requires a specific model variant:
+Each method requires a specific model variant. Using the wrong combination will result in an error or poor quality output.
 
-| Method | Required Model Variant |
-|---|---|
-| `preset_voice` | CustomVoice |
-| `voice_clone` | Base |
-| `voice_design` | VoiceDesign |
+| Model Variant | `preset_voice` | `voice_clone` | `voice_design` | Use Case |
+|---|:-:|:-:|:-:|---|
+| **Base** | ❌ | ✅ | ❌ | Voice cloning from reference audio |
+| **CustomVoice** | ✅ | ❌ | ❌ | High-quality preset voices |
+| **VoiceDesign** | ❌ | ❌ | ✅ | Generating new voices from text descriptions |
 
-The model variant is auto-detected from `config.json` in the model directory.
+The model variant is auto-detected from `config.json` in the model directory. Ensure you have downloaded the correct model for your intended use case.
 
 ## Testing
 

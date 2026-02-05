@@ -58,11 +58,39 @@ cargo build --release --features metal --no-default-features
 | `top_p` | float | いいえ | Nucleus sampling（デフォルト: 0.9） |
 | `seed` | uint64 | いいえ | 再現性のためのシード |
 
-**利用可能なスピーカー:** Serena、Vivian、UncleFu、Ryan、Aiden、OnoAnna、Sohee、Eric、Dylan
+**利用可能なスピーカー（CustomVoice モデルのみ）:**
 
-**利用可能な言語:** English、Chinese、Japanese、Korean、German、French、Russian、Portuguese、Spanish、Italian
+| スピーカー | 性別 | 特徴 |
+|---|---|---|
+| `Ryan` | 男性 | デフォルト、バランスの取れた声 |
+| `Serena` | 女性 | クリア、プロフェッショナルな声 |
+| `Vivian` | 女性 | 柔らかく親しみやすい声 |
+| `UncleFu` | 男性 | 深みのある成熟した声 |
+| `Aiden` | 男性 | 若々しくエネルギッシュな声 |
+| `OnoAnna` | 女性 | 明るく表現力豊か（日本語向け） |
+| `Sohee` | 女性 | 柔らかくメロディアス（韓国語向け） |
+| `Eric` | 男性 | 深みと響きのある声 |
+| `Dylan` | 男性 | 落ち着いた安定した声 |
+
+**利用可能な言語:**
+
+| 言語 | クラスコード |
+|---|---|
+| 英語 | `English` |
+| 中国語 | `Chinese` |
+| 日本語 | `Japanese` |
+| 韓国語 | `Korean` |
+| ドイツ語 | `German` |
+| フランス語 | `French` |
+| ロシア語 | `Russian` |
+| ポルトガル語 | `Portuguese` |
+| スペイン語 | `Spanish` |
+| イタリア語 | `Italian` |
 
 #### `voice_clone` — ボイスクローン
+
+> [!IMPORTANT]
+> **Base** モデルバリアントが必要です（例: `qwen3-tts-0.6b-base` や `qwen3-tts-1.7b-base`）。
 
 | フィールド | 型 | 必須 | 説明 |
 |---|---|---|---|
@@ -76,6 +104,9 @@ cargo build --release --features metal --no-default-features
 | `seed` | uint64 | いいえ | 再現性のためのシード |
 
 #### `voice_design` — テキスト記述による音声生成
+
+> [!IMPORTANT]
+> **VoiceDesign** モデルバリアントが必要です（例: `qwen3-tts-1.7b-voice-design`）。
 
 | フィールド | 型 | 必須 | 説明 |
 |---|---|---|---|
@@ -162,15 +193,15 @@ qwen3-tts-runner/
 
 ## モデルバリアント
 
-各メソッドには対応するモデルバリアントが必要です:
+各メソッドには対応するモデルバリアントが必要です。誤った組み合わせで使用すると、エラーが発生するか、品質の低い出力結果となります。
 
-| メソッド | 必要なモデルバリアント |
-|---|---|
-| `preset_voice` | CustomVoice |
-| `voice_clone` | Base |
-| `voice_design` | VoiceDesign |
+| モデルバリアント | `preset_voice` | `voice_clone` | `voice_design` | 用途 |
+|---|:-:|:-:|:-:|---|
+| **Base** | ❌ | ✅ | ❌ | 参照音声からのボイスクローン |
+| **CustomVoice** | ✅ | ❌ | ❌ | 高品質なプリセットボイス |
+| **VoiceDesign** | ❌ | ❌ | ✅ | テキスト記述による新規音声生成 |
 
-モデルバリアントはモデルディレクトリ内の `config.json` から自動検出されます。
+モデルバリアントはモデルディレクトリ内の `config.json` から自動検出されます。用途に合った正しいモデルをダウンロードしているか確認してください。
 
 ## テスト
 
