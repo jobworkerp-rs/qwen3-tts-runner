@@ -25,7 +25,7 @@ cli = ["dep:clap", "dep:tracing-subscriber"]
 
 [dependencies]
 jobworkerp-client = { git = "https://github.com/sutr-app/jobworkerp-client-rs.git", branch = "main" }
-qwen3-tts = { git = "https://github.com/TrevorS/qwen3-tts-rs.git", rev = "ce382fb" }
+qwen3-tts = { git = "https://github.com/TrevorS/qwen3-tts-rs.git", rev = "711ceee" }
 prost = "0.14"
 anyhow = "1.0"
 serde = { version = "1", features = ["derive"] }
@@ -180,9 +180,9 @@ fn begin_stream(&mut self, arg: Vec<u8>, metadata: HashMap<String, String>, usin
 - `&mut self` の排他性により、他のメソッドが同時にモデルにアクセスすることはない
 - スレッドが終了するまで `model` の参照は有効（`cancel` でスレッドを `join` するため）
 
-### 4.3 voice_clone / voice_design の擬似ストリーミング
+### 4.3 voice_clone の擬似ストリーミング
 
-同じスレッド + チャネルパターンだが、全体合成 → 単一チャンク → `None`:
+qwen3-tts-rsに `voice_clone` 用のストリーミングAPIが提供されていないため、同じスレッド + チャネルパターンで全体合成 → 単一チャンク → `None` の擬似ストリーミングとする:
 
 ```rust
 // voice_clone の場合
@@ -199,6 +199,8 @@ let handle = std::thread::spawn(move || {
     let _ = tx.send(None);
 });
 ```
+
+`voice_design` は `synthesize_voice_design_streaming()` を使用して `preset_voice` と同じ真のストリーミングパターンで実装する（セクション4.2参照）。
 
 ---
 

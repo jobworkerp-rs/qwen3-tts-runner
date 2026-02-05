@@ -3069,7 +3069,7 @@ dependencies = [
 [[package]]
 name = "qwen3-tts"
 version = "0.3.0"
-source = "git+https://github.com/TrevorS/qwen3-tts-rs.git?rev=ce382fb#ce382fb19a2fb559057b0c4eb9f1f2a82f77da17"
+source = "git+https://github.com/TrevorS/qwen3-tts-rs.git?rev=711ceee#711ceee07cad92673f86de8997bdf54c30caa49f"
 dependencies = [
  "anyhow",
  "audioadapter-buffers",
