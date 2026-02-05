@@ -4,6 +4,7 @@ include!(concat!(env!("OUT_DIR"), "/qwen3_tts.rs"));
 pub const METHOD_PRESET_VOICE: &str = "preset_voice";
 pub const METHOD_VOICE_CLONE: &str = "voice_clone";
 pub const METHOD_VOICE_DESIGN: &str = "voice_design";
+pub const SAMPLE_FORMAT_F32LE: &str = "f32le";
 
 #[cfg(test)]
 mod tests {
@@ -76,14 +77,14 @@ mod tests {
             audio_data: vec![0, 1, 2, 3],
             sample_rate: 24000,
             duration_ms: 1500,
-            sample_format: "f32le".to_string(),
+            sample_format: SAMPLE_FORMAT_F32LE.to_string(),
         };
         let encoded = result.encode_to_vec();
         let decoded = TtsResult::decode(encoded.as_slice()).unwrap();
         assert_eq!(decoded.audio_data, vec![0, 1, 2, 3]);
         assert_eq!(decoded.sample_rate, 24000);
         assert_eq!(decoded.duration_ms, 1500);
-        assert_eq!(decoded.sample_format, "f32le");
+        assert_eq!(decoded.sample_format, SAMPLE_FORMAT_F32LE);
     }
 
     #[test]

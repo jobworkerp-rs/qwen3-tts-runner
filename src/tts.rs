@@ -151,7 +151,7 @@ pub fn run_preset_voice(model: &Qwen3TTS, req: &PresetVoiceRequest) -> Result<Ve
 
     let audio =
         model.synthesize_with_voice(&req.text, req.speaker, req.language, Some(req.options.clone()))?;
-    encode_tts_result(&audio)
+    Ok(encode_tts_result(&audio))
 }
 
 pub fn run_voice_clone(model: &Qwen3TTS, req: &VoiceCloneRequest) -> Result<Vec<u8>> {
@@ -164,7 +164,7 @@ pub fn run_voice_clone(model: &Qwen3TTS, req: &VoiceCloneRequest) -> Result<Vec<
 
     let audio =
         model.synthesize_voice_clone(&req.text, &prompt, req.language, Some(req.options.clone()))?;
-    encode_tts_result(&audio)
+    Ok(encode_tts_result(&audio))
 }
 
 pub fn run_voice_design(model: &Qwen3TTS, req: &VoiceDesignRequest) -> Result<Vec<u8>> {
@@ -178,14 +178,14 @@ pub fn run_voice_design(model: &Qwen3TTS, req: &VoiceDesignRequest) -> Result<Ve
         req.language,
         Some(req.options.clone()),
     )?;
-    encode_tts_result(&audio)
+    Ok(encode_tts_result(&audio))
 }
 
 // --- Encoding ---
 
 /// Encode AudioBuffer into TtsResult protobuf bytes.
 /// Stores raw f32 little-endian samples directly to avoid WAV conversion overhead.
-pub fn encode_tts_result(audio: &AudioBuffer) -> Result<Vec<u8>> {
+pub fn encode_tts_result(audio: &AudioBuffer) -> Vec<u8> {
     let duration_ms = (audio.samples.len() as f64 / audio.sample_rate as f64 * 1000.0) as u64;
     let audio_data: Vec<u8> = audio
         .samples
@@ -196,17 +196,23 @@ pub fn encode_tts_result(audio: &AudioBuffer) -> Result<Vec<u8>> {
         audio_data,
         sample_rate: audio.sample_rate,
         duration_ms,
-        sample_format: "f32le".to_string(),
+        sample_format: crate::proto_types::SAMPLE_FORMAT_F32LE.to_string(),
     };
-    Ok(result.encode_to_vec())
+    result.encode_to_vec()
 }
 
 /// Decode raw f32le audio_data bytes back into a Vec<f32>.
-pub fn decode_audio_samples(audio_data: &[u8]) -> Vec<f32> {
-    audio_data
+pub fn decode_audio_samples(audio_data: &[u8]) -> Result<Vec<f32>> {
+    if !audio_data.len().is_multiple_of(4) {
+        anyhow::bail!(
+            "audio_data length {} is not a multiple of 4",
+            audio_data.len()
+        );
+    }
+    Ok(audio_data
         .chunks_exact(4)
         .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
-        .collect()
+        .collect())
 }
 
 // --- Internal helpers ---
@@ -262,16 +268,16 @@ mod tests {
     fn test_encode_tts_result() {
         let samples: Vec<f32> = (0..24000).map(|i| (i as f32 / 24000.0).sin()).collect();
         let audio = AudioBuffer::new(samples.clone(), 24000);
-        let encoded = encode_tts_result(&audio).unwrap();
+        let encoded = encode_tts_result(&audio);
         let decoded = TtsResult::decode(encoded.as_slice()).unwrap();
         assert_eq!(decoded.sample_rate, 24000);
         assert_eq!(decoded.duration_ms, 1000);
-        assert_eq!(decoded.sample_format, "f32le");
+        assert_eq!(decoded.sample_format, crate::proto_types::SAMPLE_FORMAT_F32LE);
         // raw f32le: 24000 samples * 4 bytes = 96000 bytes
         assert_eq!(decoded.audio_data.len(), 24000 * 4);
 
         // Verify lossless roundtrip
-        let restored = decode_audio_samples(&decoded.audio_data);
+        let restored = decode_audio_samples(&decoded.audio_data).unwrap();
         assert_eq!(restored.len(), samples.len());
         for (a, b) in samples.iter().zip(restored.iter()) {
             assert_eq!(a, b, "raw f32 roundtrip must be lossless");

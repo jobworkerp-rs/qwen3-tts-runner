@@ -3,7 +3,7 @@ use clap::Parser;
 use jobworkerp_client::plugins::MultiMethodPluginRunner;
 use prost::Message;
 use qwen3_tts::AudioBuffer;
-use qwen3_tts_runner::proto_types::*;
+use qwen3_tts_runner::proto_types::{self, *};
 use qwen3_tts_runner::tts::decode_audio_samples;
 use qwen3_tts_runner::wav_util::audio_buffer_to_wav_bytes;
 use qwen3_tts_runner::Qwen3TtsRunnerPlugin;
@@ -129,7 +129,13 @@ fn run_non_streaming(
     let (result, _) = plugin.run(arg_bytes, std::collections::HashMap::new(), Some(method));
     let encoded = result?;
     let tts_result = TtsResult::decode(encoded.as_slice())?;
-    let samples = decode_audio_samples(&tts_result.audio_data);
+    anyhow::ensure!(
+        tts_result.sample_format == proto_types::SAMPLE_FORMAT_F32LE,
+        "Unsupported sample format: '{}' (expected '{}')",
+        tts_result.sample_format,
+        proto_types::SAMPLE_FORMAT_F32LE
+    );
+    let samples = decode_audio_samples(&tts_result.audio_data)?;
     tracing::info!(
         "Generated audio: sample_rate={}, duration={}ms, {} samples (format={})",
         tts_result.sample_rate,
@@ -157,8 +163,14 @@ fn run_streaming(
         match plugin.receive_stream()? {
             Some(data) => {
                 let tts_result = TtsResult::decode(data.as_slice())?;
+                anyhow::ensure!(
+                    tts_result.sample_format == proto_types::SAMPLE_FORMAT_F32LE,
+                    "Unsupported sample format: '{}' (expected '{}')",
+                    tts_result.sample_format,
+                    proto_types::SAMPLE_FORMAT_F32LE
+                );
                 sample_rate = tts_result.sample_rate;
-                let chunk_samples = decode_audio_samples(&tts_result.audio_data);
+                let chunk_samples = decode_audio_samples(&tts_result.audio_data)?;
                 chunk_count += 1;
                 tracing::info!(
                     "Received chunk {}: {} samples, duration={}ms",

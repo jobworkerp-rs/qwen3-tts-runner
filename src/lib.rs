@@ -208,19 +208,9 @@ impl MultiMethodPluginRunner for Qwen3TtsRunnerPlugin {
                                 }
                                 match chunk_result {
                                     Ok(audio) => {
-                                        match tts::encode_tts_result(&audio) {
-                                            Ok(encoded) => {
-                                                if tx.send(Some(encoded)).is_err() {
-                                                    break;
-                                                }
-                                            }
-                                            Err(e) => {
-                                                tracing::error!(
-                                                    "Encoding error in stream: {}",
-                                                    e
-                                                );
-                                                break;
-                                            }
+                                        let encoded = tts::encode_tts_result(&audio);
+                                        if tx.send(Some(encoded)).is_err() {
+                                            break;
                                         }
                                     }
                                     Err(e) => {
@@ -241,6 +231,10 @@ impl MultiMethodPluginRunner for Qwen3TtsRunnerPlugin {
                 self.stream_thread = Some(handle);
             }
 
+            // voice_clone and voice_design run a single non-chunked synthesis call,
+            // so per-chunk cancellation via `canceled` flag is not applicable.
+            // Cancellation works through cancel() dropping the receiver (rx.take()),
+            // which causes tx.send() to fail and the thread to exit.
             METHOD_VOICE_CLONE => {
                 let req = tts::parse_voice_clone_args(&arg, chunk_frames)?;
 
