@@ -127,29 +127,34 @@ impl MultiMethodPluginRunner for Qwen3TtsRunnerPlugin {
         let method = using.unwrap_or(METHOD_PRESET_VOICE);
         let chunk_frames = self.chunk_frames;
 
+        if !matches!(
+            method,
+            METHOD_PRESET_VOICE | METHOD_VOICE_CLONE | METHOD_VOICE_DESIGN
+        ) {
+            return (
+                Err(anyhow!(
+                    "Unknown method: '{}'. Available methods: {}, {}, {}",
+                    method,
+                    METHOD_PRESET_VOICE,
+                    METHOD_VOICE_CLONE,
+                    METHOD_VOICE_DESIGN,
+                )),
+                metadata,
+            );
+        }
+
+        let model = match self.model.as_ref() {
+            Some(m) => m,
+            None => return (Err(anyhow!("Model is not loaded")), metadata),
+        };
         let result = match method {
-            METHOD_PRESET_VOICE | METHOD_VOICE_CLONE | METHOD_VOICE_DESIGN => {
-                let model = match self.model.as_ref() {
-                    Some(m) => m,
-                    None => return (Err(anyhow!("Model is not loaded")), metadata),
-                };
-                match method {
-                    METHOD_PRESET_VOICE => tts::parse_preset_voice_args(&arg, chunk_frames)
-                        .and_then(|req| tts::run_preset_voice(model, &req)),
-                    METHOD_VOICE_CLONE => tts::parse_voice_clone_args(&arg, chunk_frames)
-                        .and_then(|req| tts::run_voice_clone(model, &req)),
-                    METHOD_VOICE_DESIGN => tts::parse_voice_design_args(&arg, chunk_frames)
-                        .and_then(|req| tts::run_voice_design(model, &req)),
-                    _ => unreachable!(),
-                }
-            }
-            _ => Err(anyhow!(
-                "Unknown method: '{}'. Available methods: {}, {}, {}",
-                method,
-                METHOD_PRESET_VOICE,
-                METHOD_VOICE_CLONE,
-                METHOD_VOICE_DESIGN,
-            )),
+            METHOD_PRESET_VOICE => tts::parse_preset_voice_args(&arg, chunk_frames)
+                .and_then(|req| tts::run_preset_voice(model, &req)),
+            METHOD_VOICE_CLONE => tts::parse_voice_clone_args(&arg, chunk_frames)
+                .and_then(|req| tts::run_voice_clone(model, &req)),
+            METHOD_VOICE_DESIGN => tts::parse_voice_design_args(&arg, chunk_frames)
+                .and_then(|req| tts::run_voice_design(model, &req)),
+            _ => unreachable!(),
         };
         (result, metadata)
     }
@@ -181,6 +186,7 @@ impl MultiMethodPluginRunner for Qwen3TtsRunnerPlugin {
             METHOD_PRESET_VOICE => {
                 let req = tts::parse_preset_voice_args(&arg, chunk_frames)?;
                 let send_ptr = SendPtr(model_ptr as usize);
+                let canceled = self.canceled.clone();
 
                 let handle = std::thread::spawn(move || {
                     let model = unsafe { send_ptr.as_ref() };
@@ -192,6 +198,9 @@ impl MultiMethodPluginRunner for Qwen3TtsRunnerPlugin {
                     ) {
                         Ok(session) => {
                             for chunk_result in session {
+                                if canceled.load(Ordering::SeqCst) {
+                                    break;
+                                }
                                 match chunk_result {
                                     Ok(audio) => {
                                         match tts::encode_tts_result(&audio) {

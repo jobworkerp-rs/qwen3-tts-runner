@@ -272,6 +272,7 @@ qwen3-tts-runner/
 ├── Cargo.toml
 ├── build.rs
 ├── SPECIFICATION.md          # 本仕様書
+├── IMPLEMENTATION_DETAIL.md  # 実装詳細仕様書
 ├── protobuf/
 │   ├── qwen3_tts_settings.proto
 │   ├── preset_voice_args.proto
@@ -279,8 +280,12 @@ qwen3-tts-runner/
 │   ├── voice_design_args.proto
 │   └── tts_result.proto
 └── src/
-    ├── lib.rs                # プラグイン実装
-    └── wav_util.rs           # WAVバイト列変換ヘルパー
+    ├── lib.rs                # プラグイン実装（構造体、FFI、トレイト実装）
+    ├── proto_types.rs        # Protobuf生成コードのincludeとメソッド名定数
+    ├── tts.rs                # TTS合成ロジック（パース、実行、エンコード）
+    ├── wav_util.rs           # WAVバイト列変換ヘルパー
+    └── bin/
+        └── tts_cli.rs        # CLIテストツール（cli feature）
 ```
 
 ## 8. 依存関係
@@ -290,7 +295,7 @@ qwen3-tts-runner/
 | クレート | バージョン | 用途 |
 |---|---|---|
 | `jobworkerp-client` | git (main branch) | MultiMethodPluginRunnerトレイト、データ型 |
-| `qwen3-tts` | path (ローカル) | TTS推論エンジン |
+| `qwen3-tts` | git (GitHub) | TTS推論エンジン |
 | `prost` | 0.14 | Protobufエンコード/デコード |
 | `anyhow` | 1.0 | エラーハンドリング |
 | `serde` / `serde_json` | 1.0 | JSON シリアライズ |
@@ -308,7 +313,9 @@ qwen3-tts-runner/
 |---|---|
 | `cpu` (デフォルト) | CPU推論 |
 | `cuda` | NVIDIA CUDA GPU推論 |
+| `flash-attn` | Flash Attention（cudaを含む） |
 | `metal` | Apple Metal GPU推論 |
+| `cli` | CLIテストツール（clap, tracing-subscriber） |
 
 ## 9. エラーハンドリング方針
 
