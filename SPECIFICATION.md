@@ -249,8 +249,9 @@ qwen3-tts-rsの `StreamingSession<'a>` は `&'a Qwen3TTS` を借用するため�
 2. `std::thread::spawn` で専用合成スレッドを起動
 3. `std::sync::mpsc::sync_channel(2)` で `Sender<Option<Vec<u8>>>` / `Receiver` を作成
 4. 合成スレッド内でモデルへのアクセスと `StreamingSession` のライフタイムを閉じる:
-   - **`preset_voice`**: `synthesize_streaming()` → `StreamingSession` のイテレータからチャンクごとに `AudioBuffer` → WAVバイト列 → `TtsResult` → `Sender::send(Some(bytes))`
-   - **`voice_clone`** / **`voice_design`**: 全体合成 → 結果を単一チャンク → `Sender::send(Some(bytes))`
+   - **`preset_voice`**: `synthesize_streaming()` → チャンクごとの真のストリーミング
+   - **`voice_design`**: `synthesize_voice_design_streaming()` → チャンクごとの真のストリーミング（`preset_voice` と同パターン）
+   - **`voice_clone`**: 全体合成 → 単一チャンクの擬似ストリーミング
 5. 合成完了後: `Sender::send(None)` でストリーム終了を通知
 6. `Receiver` と `JoinHandle` をプラグイン構造体に保存
 
@@ -260,7 +261,7 @@ qwen3-tts-rsの `StreamingSession<'a>` は `&'a Qwen3TTS` を借用するため�
 3. `None` → `Ok(None)` を返却（ストリーム終了）
 4. チャネル切断時 → `Ok(None)` を返却
 
-> **注意:** qwen3-tts-rsの `synthesize_streaming()` は現時点でプリセットスピーカーモードのみ対応している。voice_clone / voice_design についてはストリーミングAPIが利用可能になった時点で真のストリーミング対応に移行する。それまでは擬似ストリーミング（全体合成後に単一チャンク返却）で対応する。
+> **注意:** `voice_clone` についてはqwen3-tts-rsにストリーミングAPIが提供されていないため、擬似ストリーミング（全体合成後に単一チャンク返却）で対応する。
 
 ### 6.4 キャンセル
 

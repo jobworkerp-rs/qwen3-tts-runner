@@ -234,7 +234,7 @@ impl MultiMethodPluginRunner for Qwen3TtsRunnerPlugin {
                 self.stream_thread = Some(handle);
             }
 
-            // voice_clone and voice_design run a single non-chunked synthesis call,
+            // voice_clone runs a single non-chunked synthesis call,
             // so per-chunk cancellation via `canceled` flag is not applicable.
             // Cancellation works through cancel() dropping the receiver (rx.take()),
             // which causes tx.send() to fail and the thread to exit.
@@ -257,13 +257,37 @@ impl MultiMethodPluginRunner for Qwen3TtsRunnerPlugin {
 
             METHOD_VOICE_DESIGN => {
                 let req = tts::parse_voice_design_args(&arg, chunk_frames)?;
+                let canceled = self.canceled.clone();
 
                 let handle = std::thread::spawn(move || {
-                    match tts::run_voice_design(&model, &req) {
-                        Ok(encoded) => {
-                            let _ = tx.send(Some(encoded));
+                    match model.synthesize_voice_design_streaming(
+                        &req.text,
+                        &req.instruct,
+                        req.language,
+                        req.options,
+                    ) {
+                        Ok(session) => {
+                            for chunk_result in session {
+                                if canceled.load(Ordering::SeqCst) {
+                                    break;
+                                }
+                                match chunk_result {
+                                    Ok(audio) => {
+                                        let encoded = tts::encode_tts_result(&audio);
+                                        if tx.send(Some(encoded)).is_err() {
+                                            break;
+                                        }
+                                    }
+                                    Err(e) => {
+                                        tracing::error!("Streaming chunk error: {}", e);
+                                        break;
+                                    }
+                                }
+                            }
                         }
-                        Err(e) => tracing::error!("Voice design error: {}", e),
+                        Err(e) => {
+                            tracing::error!("Failed to start streaming session: {}", e);
+                        }
                     }
                     let _ = tx.send(None);
                 });
