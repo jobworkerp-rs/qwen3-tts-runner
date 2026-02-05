@@ -76,12 +76,14 @@ mod tests {
             audio_data: vec![0, 1, 2, 3],
             sample_rate: 24000,
             duration_ms: 1500,
+            sample_format: "f32le".to_string(),
         };
         let encoded = result.encode_to_vec();
         let decoded = TtsResult::decode(encoded.as_slice()).unwrap();
         assert_eq!(decoded.audio_data, vec![0, 1, 2, 3]);
         assert_eq!(decoded.sample_rate, 24000);
         assert_eq!(decoded.duration_ms, 1500);
+        assert_eq!(decoded.sample_format, "f32le");
     }
 
     #[test]
