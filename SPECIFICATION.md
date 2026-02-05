@@ -109,9 +109,10 @@
 
 | フィールド | 型 | 説明 |
 |---|---|---|
-| `audio_data` | bytes | 音声データ（WAV形式、24kHz、16-bit PCM、モノラル） |
+| `audio_data` | bytes | 音声データ（raw サンプルバイト列） |
 | `sample_rate` | uint32 | サンプルレート（常に24000） |
 | `duration_ms` | uint64 | 音声の長さ（ミリ秒） |
+| `sample_format` | string | サンプルフォーマット（`f32le`: 32-bit float little-endian） |
 
 **ストリーミング時の出力:**
 - 各チャンクは同一の `TtsResult` 形式
@@ -218,6 +219,7 @@ message TtsResult {
   bytes audio_data = 1;
   uint32 sample_rate = 2;
   uint64 duration_ms = 3;
+  string sample_format = 4;
 }
 ```
 
