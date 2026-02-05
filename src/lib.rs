@@ -12,7 +12,7 @@ use std::{
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc::Receiver,
-        Arc,
+        Arc, Mutex,
     },
     thread::JoinHandle,
 };
@@ -24,19 +24,30 @@ use qwen3_tts::Qwen3TTS;
 
 use crate::proto_types::*;
 
-/// Wrapper to send raw pointer across thread boundary.
-/// SAFETY: Caller must guarantee the pointed-to data outlives the thread
-/// and no mutable references exist during the thread's lifetime.
-struct SendPtr(usize);
+type StreamReceiver = Mutex<Option<Receiver<Option<Vec<u8>>>>>;
 
-impl SendPtr {
-    /// SAFETY: The caller must ensure the original reference is still valid.
-    unsafe fn as_ref(&self) -> &Qwen3TTS {
-        unsafe { &*(self.0 as *const Qwen3TTS) }
+/// Safe Send+Sync wrapper for Qwen3TTS.
+///
+/// Qwen3TTS is !Send+!Sync because Encoder12Hz contains RefCell<ProjectedTransformer>.
+/// This is a qwen3-tts-rs upstream constraint. The wrapper is safe under the following
+/// invariants enforced by MultiMethodPluginRunner's &mut self contract:
+/// - No concurrent access: all trait methods take &mut self (exclusive borrow)
+/// - The RefCell is only accessed through &self methods on a single thread at a time
+/// - During streaming (begin_stream → receive_stream/cancel), the &mut self borrow
+///   prevents run() from being called, ensuring the spawned thread has exclusive
+///   model access via its Arc<SyncModel> clone
+struct SyncModel(Qwen3TTS);
+
+// SAFETY: see SyncModel doc comment above
+unsafe impl Send for SyncModel {}
+unsafe impl Sync for SyncModel {}
+
+impl std::ops::Deref for SyncModel {
+    type Target = Qwen3TTS;
+    fn deref(&self) -> &Qwen3TTS {
+        &self.0
     }
 }
-
-unsafe impl Send for SendPtr {}
 
 #[cfg(not(feature = "cli"))]
 #[global_allocator]
@@ -55,10 +66,12 @@ pub extern "C" fn free_multi_method_plugin(ptr: Box<dyn MultiMethodPluginRunner 
 }
 
 pub struct Qwen3TtsRunnerPlugin {
-    model: Option<Qwen3TTS>,
+    model: Option<Arc<SyncModel>>,
     chunk_frames: usize,
     canceled: Arc<AtomicBool>,
-    stream_receiver: Option<Receiver<Option<Vec<u8>>>>,
+    /// Mutex makes Receiver Sync-safe (Receiver is Send but !Sync).
+    /// Only accessed through &mut self, so contention never occurs.
+    stream_receiver: StreamReceiver,
     stream_thread: Option<JoinHandle<()>>,
 }
 
@@ -68,13 +81,15 @@ impl Qwen3TtsRunnerPlugin {
             model: None,
             chunk_frames: 10,
             canceled: Arc::new(AtomicBool::new(false)),
-            stream_receiver: None,
+            stream_receiver: Mutex::new(None),
             stream_thread: None,
         }
     }
 
     fn cleanup_stream(&mut self) {
-        self.stream_receiver.take();
+        if let Ok(mut rx) = self.stream_receiver.lock() {
+            rx.take();
+        }
         if let Some(handle) = self.stream_thread.take() {
             let _ = handle.join();
         }
@@ -105,7 +120,7 @@ impl MultiMethodPluginRunner for Qwen3TtsRunnerPlugin {
         let device = qwen3_tts::parse_device(device_str)?;
 
         let model = Qwen3TTS::from_pretrained(&settings.model_path, device)?;
-        self.model = Some(model);
+        self.model = Some(Arc::new(SyncModel(model)));
 
         if let Some(cf) = settings.chunk_frames {
             self.chunk_frames = cf as usize;
@@ -127,29 +142,34 @@ impl MultiMethodPluginRunner for Qwen3TtsRunnerPlugin {
         let method = using.unwrap_or(METHOD_PRESET_VOICE);
         let chunk_frames = self.chunk_frames;
 
+        if !matches!(
+            method,
+            METHOD_PRESET_VOICE | METHOD_VOICE_CLONE | METHOD_VOICE_DESIGN
+        ) {
+            return (
+                Err(anyhow!(
+                    "Unknown method: '{}'. Available methods: {}, {}, {}",
+                    method,
+                    METHOD_PRESET_VOICE,
+                    METHOD_VOICE_CLONE,
+                    METHOD_VOICE_DESIGN,
+                )),
+                metadata,
+            );
+        }
+
+        let model = match self.model.as_ref() {
+            Some(m) => m,
+            None => return (Err(anyhow!("Model is not loaded")), metadata),
+        };
         let result = match method {
-            METHOD_PRESET_VOICE | METHOD_VOICE_CLONE | METHOD_VOICE_DESIGN => {
-                let model = match self.model.as_ref() {
-                    Some(m) => m,
-                    None => return (Err(anyhow!("Model is not loaded")), metadata),
-                };
-                match method {
-                    METHOD_PRESET_VOICE => tts::parse_preset_voice_args(&arg, chunk_frames)
-                        .and_then(|req| tts::run_preset_voice(model, &req)),
-                    METHOD_VOICE_CLONE => tts::parse_voice_clone_args(&arg, chunk_frames)
-                        .and_then(|req| tts::run_voice_clone(model, &req)),
-                    METHOD_VOICE_DESIGN => tts::parse_voice_design_args(&arg, chunk_frames)
-                        .and_then(|req| tts::run_voice_design(model, &req)),
-                    _ => unreachable!(),
-                }
-            }
-            _ => Err(anyhow!(
-                "Unknown method: '{}'. Available methods: {}, {}, {}",
-                method,
-                METHOD_PRESET_VOICE,
-                METHOD_VOICE_CLONE,
-                METHOD_VOICE_DESIGN,
-            )),
+            METHOD_PRESET_VOICE => tts::parse_preset_voice_args(&arg, chunk_frames)
+                .and_then(|req| tts::run_preset_voice(model, &req)),
+            METHOD_VOICE_CLONE => tts::parse_voice_clone_args(&arg, chunk_frames)
+                .and_then(|req| tts::run_voice_clone(model, &req)),
+            METHOD_VOICE_DESIGN => tts::parse_voice_design_args(&arg, chunk_frames)
+                .and_then(|req| tts::run_voice_design(model, &req)),
+            _ => unreachable!(),
         };
         (result, metadata)
     }
@@ -165,25 +185,19 @@ impl MultiMethodPluginRunner for Qwen3TtsRunnerPlugin {
 
         let model = self
             .model
-            .as_ref()
+            .clone()
             .ok_or_else(|| anyhow!("Model is not loaded"))?;
 
         let method = using.unwrap_or(METHOD_PRESET_VOICE);
         let (tx, rx) = std::sync::mpsc::sync_channel::<Option<Vec<u8>>>(2);
         let chunk_frames = self.chunk_frames;
 
-        // SAFETY: model lives in self.model which outlives the stream thread.
-        // The thread is joined in cleanup_stream()/cancel() before model can be dropped.
-        // &mut self exclusivity prevents concurrent model access.
-        let model_ptr = model as *const Qwen3TTS;
-
         match method {
             METHOD_PRESET_VOICE => {
                 let req = tts::parse_preset_voice_args(&arg, chunk_frames)?;
-                let send_ptr = SendPtr(model_ptr as usize);
+                let canceled = self.canceled.clone();
 
                 let handle = std::thread::spawn(move || {
-                    let model = unsafe { send_ptr.as_ref() };
                     match model.synthesize_streaming(
                         &req.text,
                         req.speaker,
@@ -192,21 +206,14 @@ impl MultiMethodPluginRunner for Qwen3TtsRunnerPlugin {
                     ) {
                         Ok(session) => {
                             for chunk_result in session {
+                                if canceled.load(Ordering::SeqCst) {
+                                    break;
+                                }
                                 match chunk_result {
                                     Ok(audio) => {
-                                        match tts::encode_tts_result(&audio) {
-                                            Ok(encoded) => {
-                                                if tx.send(Some(encoded)).is_err() {
-                                                    break;
-                                                }
-                                            }
-                                            Err(e) => {
-                                                tracing::error!(
-                                                    "WAV encoding error in stream: {}",
-                                                    e
-                                                );
-                                                break;
-                                            }
+                                        let encoded = tts::encode_tts_result(&audio);
+                                        if tx.send(Some(encoded)).is_err() {
+                                            break;
                                         }
                                     }
                                     Err(e) => {
@@ -223,17 +230,19 @@ impl MultiMethodPluginRunner for Qwen3TtsRunnerPlugin {
                     let _ = tx.send(None);
                 });
 
-                self.stream_receiver = Some(rx);
+                *self.stream_receiver.lock().unwrap_or_else(|e| e.into_inner()) = Some(rx);
                 self.stream_thread = Some(handle);
             }
 
+            // voice_clone and voice_design run a single non-chunked synthesis call,
+            // so per-chunk cancellation via `canceled` flag is not applicable.
+            // Cancellation works through cancel() dropping the receiver (rx.take()),
+            // which causes tx.send() to fail and the thread to exit.
             METHOD_VOICE_CLONE => {
                 let req = tts::parse_voice_clone_args(&arg, chunk_frames)?;
-                let send_ptr = SendPtr(model_ptr as usize);
 
                 let handle = std::thread::spawn(move || {
-                    let model = unsafe { send_ptr.as_ref() };
-                    match tts::run_voice_clone(model, &req) {
+                    match tts::run_voice_clone(&model, &req) {
                         Ok(encoded) => {
                             let _ = tx.send(Some(encoded));
                         }
@@ -242,17 +251,15 @@ impl MultiMethodPluginRunner for Qwen3TtsRunnerPlugin {
                     let _ = tx.send(None);
                 });
 
-                self.stream_receiver = Some(rx);
+                *self.stream_receiver.lock().unwrap_or_else(|e| e.into_inner()) = Some(rx);
                 self.stream_thread = Some(handle);
             }
 
             METHOD_VOICE_DESIGN => {
                 let req = tts::parse_voice_design_args(&arg, chunk_frames)?;
-                let send_ptr = SendPtr(model_ptr as usize);
 
                 let handle = std::thread::spawn(move || {
-                    let model = unsafe { send_ptr.as_ref() };
-                    match tts::run_voice_design(model, &req) {
+                    match tts::run_voice_design(&model, &req) {
                         Ok(encoded) => {
                             let _ = tx.send(Some(encoded));
                         }
@@ -261,7 +268,7 @@ impl MultiMethodPluginRunner for Qwen3TtsRunnerPlugin {
                     let _ = tx.send(None);
                 });
 
-                self.stream_receiver = Some(rx);
+                *self.stream_receiver.lock().unwrap_or_else(|e| e.into_inner()) = Some(rx);
                 self.stream_thread = Some(handle);
             }
 
@@ -280,25 +287,32 @@ impl MultiMethodPluginRunner for Qwen3TtsRunnerPlugin {
     }
 
     fn receive_stream(&mut self) -> Result<Option<Vec<u8>>> {
-        match self.stream_receiver.as_ref() {
-            Some(rx) => match rx.recv() {
-                Ok(Some(data)) => Ok(Some(data)),
-                Ok(None) => {
-                    self.cleanup_stream();
-                    Ok(None)
-                }
-                Err(_) => {
-                    self.cleanup_stream();
-                    Ok(None)
-                }
-            },
-            None => Ok(None),
+        let rx = {
+            let mut guard = self.stream_receiver.lock().unwrap_or_else(|e| e.into_inner());
+            match guard.take() {
+                Some(rx) => rx,
+                None => return Ok(None),
+            }
+        };
+        // Mutex is released here — no deadlock risk during blocking recv
+        match rx.recv() {
+            Ok(Some(data)) => {
+                *self.stream_receiver.lock().unwrap_or_else(|e| e.into_inner()) = Some(rx);
+                Ok(Some(data))
+            }
+            Ok(None) | Err(_) => {
+                drop(rx);
+                self.cleanup_stream();
+                Ok(None)
+            }
         }
     }
 
     fn cancel(&mut self) -> bool {
         self.canceled.store(true, Ordering::SeqCst);
-        self.stream_receiver.take();
+        if let Ok(mut rx) = self.stream_receiver.lock() {
+            rx.take();
+        }
         if let Some(handle) = self.stream_thread.take() {
             let _ = handle.join();
         }
@@ -393,10 +407,6 @@ impl MultiMethodPluginRunner for Qwen3TtsRunnerPlugin {
     }
 }
 
-// SAFETY: Qwen3TTS uses Arc-based tensors (candle-core) internally.
-// The plugin is accessed through &mut self (exclusive access) in MultiMethodPluginRunner.
-unsafe impl Send for Qwen3TtsRunnerPlugin {}
-unsafe impl Sync for Qwen3TtsRunnerPlugin {}
 
 #[cfg(test)]
 mod tests {

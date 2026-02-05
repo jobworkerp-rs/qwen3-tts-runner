@@ -19,11 +19,13 @@ crate-type = ["cdylib", "lib"]
 default = ["cpu"]
 cpu = ["qwen3-tts/cpu"]
 cuda = ["qwen3-tts/cuda"]
+flash-attn = ["cuda", "qwen3-tts/flash-attn"]
 metal = ["qwen3-tts/metal"]
+cli = ["dep:clap", "dep:tracing-subscriber"]
 
 [dependencies]
 jobworkerp-client = { git = "https://github.com/sutr-app/jobworkerp-client-rs.git", branch = "main" }
-qwen3-tts = { path = "../../qwen3-tts-rs" }
+qwen3-tts = { git = "https://github.com/TrevorS/qwen3-tts-rs.git", rev = "ce382fb" }
 prost = "0.14"
 anyhow = "1.0"
 serde = { version = "1", features = ["derive"] }
@@ -31,6 +33,8 @@ serde_json = "1"
 schemars = "1.0.2"
 tracing = "0.1"
 hound = "3.5"
+clap = { version = "4", features = ["derive"], optional = true }
+tracing-subscriber = { version = "0.3", optional = true }
 
 [build-dependencies]
 prost-build = "0.14"
@@ -39,7 +43,8 @@ prost-build = "0.14"
 **設計判断:**
 - `crate-type = ["cdylib", "lib"]`: FFIプラグインとして動的ライブラリを出力しつつ、`lib` でユニットテストも可能にする
 - `edition = "2024"`: 最新のRustエディション
-- `qwen3-tts` はローカルパス参照（開発中のため）
+- `qwen3-tts` は git 参照（rev 固定）
+- `clap` / `tracing-subscriber` は `cli` feature で条件付き依存（cdylib ビルド時のコンパイル時間削減）
 - `tokio` / `futures` / `async-stream` は不要（ストリーミングは `std::thread` + `std::sync::mpsc` で実装）
 
 ---
@@ -72,8 +77,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ```
 
 **注意点:**
-- `prost-build` は proto3 の `optional` フィールドを `Option<T>` として生成する
-- `--experimental_allow_proto3_optional` フラグは `prost-build` では自動的に処理されるため明示不要
+- `prost-build` は proto3 の `optional` フィールドを `Option<T>` として自動的に生成する
 - 全型に `serde::Serialize`, `serde::Deserialize`, `schemars::JsonSchema` を derive することで、`schemars::schema_for!` マクロが使用可能になる
 
 ---
@@ -542,14 +546,28 @@ fn build_synthesis_options(
 
 ## 10. TtsResult エンコード
 
+`AudioBuffer` の f32 サンプルを WAV に変換せず、raw f32 little-endian バイト列としてそのまま `audio_data` に格納する。WAV ヘッダ構築・量子化のオーバーヘッドを排除し、ロスレスでサンプルを受け渡す。
+
 ```rust
-fn encode_tts_result(wav_bytes: &[u8], sample_rate: u32, duration_ms: u64) -> Vec<u8> {
+pub fn encode_tts_result(audio: &AudioBuffer) -> Result<Vec<u8>> {
+    let duration_ms = (audio.samples.len() as f64 / audio.sample_rate as f64 * 1000.0) as u64;
+    let audio_data: Vec<u8> = audio.samples.iter().flat_map(|s| s.to_le_bytes()).collect();
     let result = TtsResult {
-        audio_data: wav_bytes.to_vec(),
-        sample_rate,
+        audio_data,
+        sample_rate: audio.sample_rate,
         duration_ms,
+        sample_format: "f32le".to_string(),
     };
-    result.encode_to_vec()
+    Ok(result.encode_to_vec())
+}
+```
+
+受信側でのデコード:
+```rust
+pub fn decode_audio_samples(audio_data: &[u8]) -> Vec<f32> {
+    audio_data.chunks_exact(4)
+        .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+        .collect()
 }
 ```
 
@@ -644,12 +662,22 @@ fn test_preset_voice_synthesis() {
 ```
 src/
 ├── lib.rs          # プラグイン構造体、FFIエントリーポイント、トレイト実装
-└── wav_util.rs     # audio_buffer_to_wav_bytes(), wav_bytes_to_audio_buffer()
+├── proto_types.rs  # Protobuf生成コードのincludeとメソッド名定数
+├── tts.rs          # TTS合成ロジック（パース、実行、エンコード、ヘルパー関数）
+├── wav_util.rs     # audio_buffer_to_wav_bytes(), wav_bytes_to_audio_buffer()
+└── bin/
+    └── tts_cli.rs  # CLIテストツール（cli feature 必須）
 ```
 
 `lib.rs` の内部構成:
-- Protobuf生成コードの `include!`
 - `Qwen3TtsRunnerPlugin` 構造体定義
 - `MultiMethodPluginRunner` トレイト実装
-- ヘルパー関数（パーサー、SynthesisOptions構築、TtsResultエンコード）
+- ストリーミング用 `SendPtr` ラッパーと `cleanup_stream()` ヘルパー
 - ユニットテスト (`#[cfg(test)]` モジュール)
+
+`tts.rs` の内部構成:
+- リクエスト構造体（`PresetVoiceRequest`, `VoiceCloneRequest`, `VoiceDesignRequest`）
+- パース関数（`parse_preset_voice_args`, `parse_voice_clone_args`, `parse_voice_design_args`）
+- 合成実行関数（`run_preset_voice`, `run_voice_clone`, `run_voice_design`）
+- エンコード関数（`encode_tts_result`）
+- ヘルパー関数（`build_synthesis_options`）
