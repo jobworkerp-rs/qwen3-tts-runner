@@ -4,7 +4,8 @@ use jobworkerp_client::plugins::MultiMethodPluginRunner;
 use prost::Message;
 use qwen3_tts::AudioBuffer;
 use qwen3_tts_runner::proto_types::*;
-use qwen3_tts_runner::wav_util::{audio_buffer_to_wav_bytes, wav_bytes_to_audio_buffer};
+use qwen3_tts_runner::tts::decode_audio_samples;
+use qwen3_tts_runner::wav_util::audio_buffer_to_wav_bytes;
 use qwen3_tts_runner::Qwen3TtsRunnerPlugin;
 
 #[derive(Parser, Debug)]
@@ -128,13 +129,17 @@ fn run_non_streaming(
     let (result, _) = plugin.run(arg_bytes, std::collections::HashMap::new(), Some(method));
     let encoded = result?;
     let tts_result = TtsResult::decode(encoded.as_slice())?;
+    let samples = decode_audio_samples(&tts_result.audio_data);
     tracing::info!(
-        "Generated audio: sample_rate={}, duration={}ms, size={} bytes",
+        "Generated audio: sample_rate={}, duration={}ms, {} samples (format={})",
         tts_result.sample_rate,
         tts_result.duration_ms,
-        tts_result.audio_data.len()
+        samples.len(),
+        tts_result.sample_format
     );
-    Ok(tts_result.audio_data)
+    let audio = AudioBuffer::new(samples, tts_result.sample_rate);
+    let wav_bytes = audio_buffer_to_wav_bytes(&audio)?;
+    Ok(wav_bytes)
 }
 
 fn run_streaming(
@@ -153,15 +158,15 @@ fn run_streaming(
             Some(data) => {
                 let tts_result = TtsResult::decode(data.as_slice())?;
                 sample_rate = tts_result.sample_rate;
-                let audio_buf = wav_bytes_to_audio_buffer(&tts_result.audio_data)?;
-                all_samples.extend_from_slice(&audio_buf.samples);
+                let chunk_samples = decode_audio_samples(&tts_result.audio_data);
                 chunk_count += 1;
                 tracing::info!(
                     "Received chunk {}: {} samples, duration={}ms",
                     chunk_count,
-                    audio_buf.samples.len(),
+                    chunk_samples.len(),
                     tts_result.duration_ms
                 );
+                all_samples.extend_from_slice(&chunk_samples);
             }
             None => break,
         }

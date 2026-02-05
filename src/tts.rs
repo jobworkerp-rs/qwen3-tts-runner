@@ -3,7 +3,7 @@ use prost::Message;
 use qwen3_tts::{AudioBuffer, Language, Qwen3TTS, Speaker, SynthesisOptions};
 
 use crate::proto_types::{PresetVoiceArgs, TtsResult, VoiceCloneArgs, VoiceDesignArgs};
-use crate::wav_util::{audio_buffer_to_wav_bytes, wav_bytes_to_audio_buffer};
+use crate::wav_util::wav_bytes_to_audio_buffer;
 
 // --- Parsed request types ---
 
@@ -183,15 +183,30 @@ pub fn run_voice_design(model: &Qwen3TTS, req: &VoiceDesignRequest) -> Result<Ve
 
 // --- Encoding ---
 
+/// Encode AudioBuffer into TtsResult protobuf bytes.
+/// Stores raw f32 little-endian samples directly to avoid WAV conversion overhead.
 pub fn encode_tts_result(audio: &AudioBuffer) -> Result<Vec<u8>> {
     let duration_ms = (audio.samples.len() as f64 / audio.sample_rate as f64 * 1000.0) as u64;
-    let wav_bytes = audio_buffer_to_wav_bytes(audio)?;
+    let audio_data: Vec<u8> = audio
+        .samples
+        .iter()
+        .flat_map(|s| s.to_le_bytes())
+        .collect();
     let result = TtsResult {
-        audio_data: wav_bytes,
+        audio_data,
         sample_rate: audio.sample_rate,
         duration_ms,
+        sample_format: "f32le".to_string(),
     };
     Ok(result.encode_to_vec())
+}
+
+/// Decode raw f32le audio_data bytes back into a Vec<f32>.
+pub fn decode_audio_samples(audio_data: &[u8]) -> Vec<f32> {
+    audio_data
+        .chunks_exact(4)
+        .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+        .collect()
 }
 
 // --- Internal helpers ---
@@ -245,14 +260,22 @@ mod tests {
 
     #[test]
     fn test_encode_tts_result() {
-        // 24000 samples at 24000Hz = 1 second
         let samples: Vec<f32> = (0..24000).map(|i| (i as f32 / 24000.0).sin()).collect();
-        let audio = AudioBuffer::new(samples, 24000);
+        let audio = AudioBuffer::new(samples.clone(), 24000);
         let encoded = encode_tts_result(&audio).unwrap();
         let decoded = TtsResult::decode(encoded.as_slice()).unwrap();
         assert_eq!(decoded.sample_rate, 24000);
         assert_eq!(decoded.duration_ms, 1000);
-        assert!(!decoded.audio_data.is_empty());
+        assert_eq!(decoded.sample_format, "f32le");
+        // raw f32le: 24000 samples * 4 bytes = 96000 bytes
+        assert_eq!(decoded.audio_data.len(), 24000 * 4);
+
+        // Verify lossless roundtrip
+        let restored = decode_audio_samples(&decoded.audio_data);
+        assert_eq!(restored.len(), samples.len());
+        for (a, b) in samples.iter().zip(restored.iter()) {
+            assert_eq!(a, b, "raw f32 roundtrip must be lossless");
+        }
     }
 
     #[test]
