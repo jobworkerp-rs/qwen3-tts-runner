@@ -3,8 +3,6 @@ name: CI
 on:
   pull_request:
     branches: [main]
-  push:
-    branches: [main]
 
 env:
   CARGO_TERM_COLOR: always
@@ -19,8 +17,6 @@ jobs:
     name: Test
     runs-on: ubuntu-latest
     container: gitea.sutr.app/servers/rust-gpu-build:main
-
-    if: github.event_name == 'pull_request'
 
     steps:
     - name: Install Node.js and npm
