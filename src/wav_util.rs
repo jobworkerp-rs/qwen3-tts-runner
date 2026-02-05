@@ -32,7 +32,7 @@ pub fn wav_bytes_to_audio_buffer(wav_bytes: &[u8]) -> Result<AudioBuffer> {
             .into_samples::<f32>()
             .collect::<Result<Vec<_>, _>>()?,
         hound::SampleFormat::Int => {
-            let max_val = (1 << (spec.bits_per_sample - 1)) as f32;
+            let max_val = (1_i64 << (spec.bits_per_sample - 1)) as f32;
             reader
                 .into_samples::<i32>()
                 .map(|s| s.map(|v| v as f32 / max_val))
