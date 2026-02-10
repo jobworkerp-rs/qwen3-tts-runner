@@ -42,6 +42,7 @@
 | `top_k` | uint32 | 任意 | Top-kサンプリング（デフォルト: 50） |
 | `top_p` | float | 任意 | Nucleus sampling（デフォルト: 0.9） |
 | `seed` | uint64 | 任意 | 再現性のためのシード |
+| `crossfade_ms` | float | 任意 | ストリーミング時チャンク境界のクロスフェード長（ms、デフォルト: 20.0、0で無効化） |
 
 > **型変換注記**: Proto定義の `temperature` (float/f32)、`top_k` (uint32) は、qwen3-tts-rs の `SynthesisOptions` では `temperature: f64`、`top_k: usize` であるため、実装時にキャスト（`as f64`、`as usize`）が必要。`top_p` も同様に `f64` へキャストする。
 
@@ -95,6 +96,7 @@
 | `top_k` | uint32 | 任意 | Top-kサンプリング（デフォルト: 50） |
 | `top_p` | float | 任意 | Nucleus sampling（デフォルト: 0.9） |
 | `seed` | uint64 | 任意 | 再現性のためのシード |
+| `crossfade_ms` | float | 任意 | ストリーミング時チャンク境界のクロスフェード長（ms、デフォルト: 20.0、0で無効化） |
 
 **instruct記述例:**
 - `"A cheerful young female voice with high pitch"`
@@ -171,6 +173,7 @@ message PresetVoiceArgs {
   optional uint32 top_k = 5;
   optional float top_p = 6;
   optional uint64 seed = 7;
+  optional float crossfade_ms = 8;
 }
 ```
 
@@ -206,6 +209,7 @@ message VoiceDesignArgs {
   optional uint32 top_k = 5;
   optional float top_p = 6;
   optional uint64 seed = 7;
+  optional float crossfade_ms = 8;
 }
 ```
 

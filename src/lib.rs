@@ -196,6 +196,7 @@ impl MultiMethodPluginRunner for Qwen3TtsRunnerPlugin {
             METHOD_PRESET_VOICE => {
                 let req = tts::parse_preset_voice_args(&arg, chunk_frames)?;
                 let canceled = self.canceled.clone();
+                let crossfade_ms = req.crossfade_ms;
 
                 let handle = std::thread::spawn(move || {
                     match model.synthesize_streaming(
@@ -212,19 +213,24 @@ impl MultiMethodPluginRunner for Qwen3TtsRunnerPlugin {
                                 }
                                 match chunk_result {
                                     Ok(mut audio) => {
-                                        if !prev_tail.is_empty() {
+                                        if !prev_tail.is_empty() && crossfade_ms > 0.0 {
                                             tts::crossfade_chunks(
                                                 &prev_tail,
                                                 &mut audio.samples,
                                                 audio.sample_rate,
+                                                crossfade_ms,
                                             );
                                         }
-                                        let tail_len =
-                                            ((audio.sample_rate as f32 * 20.0 / 1000.0) as usize)
+                                        if crossfade_ms > 0.0 {
+                                            let tail_len = ((audio.sample_rate as f32
+                                                * crossfade_ms
+                                                / 1000.0)
+                                                as usize)
                                                 .min(audio.samples.len());
-                                        prev_tail = audio.samples
-                                            [audio.samples.len() - tail_len..]
-                                            .to_vec();
+                                            prev_tail = audio.samples
+                                                [audio.samples.len() - tail_len..]
+                                                .to_vec();
+                                        }
                                         let encoded = tts::encode_tts_result(&audio);
                                         if tx.send(Some(encoded)).is_err() {
                                             break;
@@ -272,6 +278,7 @@ impl MultiMethodPluginRunner for Qwen3TtsRunnerPlugin {
             METHOD_VOICE_DESIGN => {
                 let req = tts::parse_voice_design_args(&arg, chunk_frames)?;
                 let canceled = self.canceled.clone();
+                let crossfade_ms = req.crossfade_ms;
 
                 let handle = std::thread::spawn(move || {
                     match model.synthesize_voice_design_streaming(
@@ -288,19 +295,24 @@ impl MultiMethodPluginRunner for Qwen3TtsRunnerPlugin {
                                 }
                                 match chunk_result {
                                     Ok(mut audio) => {
-                                        if !prev_tail.is_empty() {
+                                        if !prev_tail.is_empty() && crossfade_ms > 0.0 {
                                             tts::crossfade_chunks(
                                                 &prev_tail,
                                                 &mut audio.samples,
                                                 audio.sample_rate,
+                                                crossfade_ms,
                                             );
                                         }
-                                        let tail_len =
-                                            ((audio.sample_rate as f32 * 20.0 / 1000.0) as usize)
+                                        if crossfade_ms > 0.0 {
+                                            let tail_len = ((audio.sample_rate as f32
+                                                * crossfade_ms
+                                                / 1000.0)
+                                                as usize)
                                                 .min(audio.samples.len());
-                                        prev_tail = audio.samples
-                                            [audio.samples.len() - tail_len..]
-                                            .to_vec();
+                                            prev_tail = audio.samples
+                                                [audio.samples.len() - tail_len..]
+                                                .to_vec();
+                                        }
                                         let encoded = tts::encode_tts_result(&audio);
                                         if tx.send(Some(encoded)).is_err() {
                                             break;
