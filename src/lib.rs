@@ -205,12 +205,26 @@ impl MultiMethodPluginRunner for Qwen3TtsRunnerPlugin {
                         req.options,
                     ) {
                         Ok(session) => {
+                            let mut prev_tail: Vec<f32> = Vec::new();
                             for chunk_result in session {
                                 if canceled.load(Ordering::SeqCst) {
                                     break;
                                 }
                                 match chunk_result {
-                                    Ok(audio) => {
+                                    Ok(mut audio) => {
+                                        if !prev_tail.is_empty() {
+                                            tts::crossfade_chunks(
+                                                &prev_tail,
+                                                &mut audio.samples,
+                                                audio.sample_rate,
+                                            );
+                                        }
+                                        let tail_len =
+                                            ((audio.sample_rate as f32 * 20.0 / 1000.0) as usize)
+                                                .min(audio.samples.len());
+                                        prev_tail = audio.samples
+                                            [audio.samples.len() - tail_len..]
+                                            .to_vec();
                                         let encoded = tts::encode_tts_result(&audio);
                                         if tx.send(Some(encoded)).is_err() {
                                             break;
@@ -267,12 +281,26 @@ impl MultiMethodPluginRunner for Qwen3TtsRunnerPlugin {
                         req.options,
                     ) {
                         Ok(session) => {
+                            let mut prev_tail: Vec<f32> = Vec::new();
                             for chunk_result in session {
                                 if canceled.load(Ordering::SeqCst) {
                                     break;
                                 }
                                 match chunk_result {
-                                    Ok(audio) => {
+                                    Ok(mut audio) => {
+                                        if !prev_tail.is_empty() {
+                                            tts::crossfade_chunks(
+                                                &prev_tail,
+                                                &mut audio.samples,
+                                                audio.sample_rate,
+                                            );
+                                        }
+                                        let tail_len =
+                                            ((audio.sample_rate as f32 * 20.0 / 1000.0) as usize)
+                                                .min(audio.samples.len());
+                                        prev_tail = audio.samples
+                                            [audio.samples.len() - tail_len..]
+                                            .to_vec();
                                         let encoded = tts::encode_tts_result(&audio);
                                         if tx.send(Some(encoded)).is_err() {
                                             break;
