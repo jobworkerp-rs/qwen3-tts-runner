@@ -13,6 +13,7 @@ pub struct PresetVoiceRequest {
     pub speaker: Speaker,
     pub language: Language,
     pub options: SynthesisOptions,
+    pub crossfade_ms: f32,
 }
 
 #[derive(Debug)]
@@ -30,6 +31,7 @@ pub struct VoiceDesignRequest {
     pub instruct: String,
     pub language: Language,
     pub options: SynthesisOptions,
+    pub crossfade_ms: f32,
 }
 
 // --- Parsing functions ---
@@ -63,11 +65,14 @@ pub fn parse_preset_voice_args(arg: &[u8], chunk_frames: usize) -> Result<Preset
         chunk_frames,
     );
 
+    let crossfade_ms = args.crossfade_ms.unwrap_or(DEFAULT_CROSSFADE_MS);
+
     Ok(PresetVoiceRequest {
         text: args.text,
         speaker,
         language,
         options,
+        crossfade_ms,
     })
 }
 
@@ -132,11 +137,14 @@ pub fn parse_voice_design_args(arg: &[u8], chunk_frames: usize) -> Result<VoiceD
         chunk_frames,
     );
 
+    let crossfade_ms = args.crossfade_ms.unwrap_or(DEFAULT_CROSSFADE_MS);
+
     Ok(VoiceDesignRequest {
         text: args.text,
         instruct: args.instruct,
         language,
         options,
+        crossfade_ms,
     })
 }
 
@@ -217,16 +225,21 @@ pub fn decode_audio_samples(audio_data: &[u8]) -> Result<Vec<f32>> {
 
 // --- Crossfade ---
 
-const CROSSFADE_MS: f32 = 20.0;
+pub const DEFAULT_CROSSFADE_MS: f32 = 20.0;
 
 /// Apply cosine crossfade between the tail of the previous chunk and the head of the current chunk.
 /// Modifies `current_samples` in-place. Returns the number of samples crossfaded.
+/// Pass `crossfade_ms <= 0.0` to disable crossfade.
 pub fn crossfade_chunks(
     prev_tail: &[f32],
     current_samples: &mut [f32],
     sample_rate: u32,
+    crossfade_ms: f32,
 ) -> usize {
-    let overlap = ((sample_rate as f32 * CROSSFADE_MS / 1000.0) as usize)
+    if crossfade_ms <= 0.0 {
+        return 0;
+    }
+    let overlap = ((sample_rate as f32 * crossfade_ms / 1000.0) as usize)
         .min(prev_tail.len())
         .min(current_samples.len());
     if overlap == 0 {
@@ -320,6 +333,7 @@ mod tests {
             top_k: None,
             top_p: None,
             seed: None,
+            crossfade_ms: None,
         };
         let encoded = args.encode_to_vec();
         let result = parse_preset_voice_args(&encoded, 10);
@@ -376,6 +390,7 @@ mod tests {
             top_k: None,
             top_p: None,
             seed: None,
+            crossfade_ms: None,
         };
         let encoded = args.encode_to_vec();
         let result = parse_voice_design_args(&encoded, 10);
@@ -388,11 +403,11 @@ mod tests {
         // At i=0 (t≈0): output ≈ prev_tail value
         // At i=overlap-1 (t≈1): output ≈ current value
         let sample_rate = 24000;
-        let overlap = (sample_rate as f32 * CROSSFADE_MS / 1000.0) as usize; // 480
+        let overlap = (sample_rate as f32 * DEFAULT_CROSSFADE_MS / 1000.0) as usize; // 480
         let prev_tail: Vec<f32> = vec![1.0; overlap];
         let mut current: Vec<f32> = vec![0.0; overlap + 100];
 
-        let result = crossfade_chunks(&prev_tail, &mut current, sample_rate);
+        let result = crossfade_chunks(&prev_tail, &mut current, sample_rate, DEFAULT_CROSSFADE_MS);
         assert_eq!(result, overlap);
 
         // First sample: t ≈ 0, so output ≈ prev_tail (1.0)
@@ -416,7 +431,7 @@ mod tests {
         let prev_tail = vec![1.0; 10];
         let mut current = vec![0.0; 5];
         // overlap is min(480, 10, 5) = 5
-        let result = crossfade_chunks(&prev_tail, &mut current, 24000);
+        let result = crossfade_chunks(&prev_tail, &mut current, 24000, DEFAULT_CROSSFADE_MS);
         assert_eq!(result, 5);
     }
 
@@ -424,10 +439,29 @@ mod tests {
     fn test_crossfade_empty_prev_tail() {
         let prev_tail: Vec<f32> = vec![];
         let mut current = vec![0.5; 100];
-        let result = crossfade_chunks(&prev_tail, &mut current, 24000);
+        let result = crossfade_chunks(&prev_tail, &mut current, 24000, DEFAULT_CROSSFADE_MS);
         assert_eq!(result, 0);
         // current unchanged
         assert_eq!(current[0], 0.5);
+    }
+
+    #[test]
+    fn test_crossfade_disabled_with_zero() {
+        let prev_tail = vec![1.0; 480];
+        let mut current = vec![0.0; 1000];
+        let result = crossfade_chunks(&prev_tail, &mut current, 24000, 0.0);
+        assert_eq!(result, 0);
+        // current unchanged
+        assert_eq!(current[0], 0.0);
+    }
+
+    #[test]
+    fn test_crossfade_disabled_with_negative() {
+        let prev_tail = vec![1.0; 480];
+        let mut current = vec![0.0; 1000];
+        let result = crossfade_chunks(&prev_tail, &mut current, 24000, -1.0);
+        assert_eq!(result, 0);
+        assert_eq!(current[0], 0.0);
     }
 
     #[test]
@@ -440,6 +474,7 @@ mod tests {
             top_k: None,
             top_p: None,
             seed: None,
+            crossfade_ms: None,
         };
         let encoded = args.encode_to_vec();
         let result = parse_voice_design_args(&encoded, 10);

@@ -56,6 +56,10 @@ struct Args {
     #[arg(short, long, default_value = "output.wav")]
     output: String,
 
+    /// Crossfade duration in ms at chunk boundaries (0 to disable, default: 20)
+    #[arg(long)]
+    crossfade_ms: Option<f32>,
+
     /// Enable streaming mode
     #[arg(long)]
     stream: bool,
@@ -105,6 +109,7 @@ fn encode_method_args(args: &Args) -> Result<(&'static str, Vec<u8>)> {
             top_k: Some(args.top_k),
             top_p: Some(args.top_p),
             seed: Some(args.seed),
+            crossfade_ms: args.crossfade_ms,
         };
         Ok((METHOD_VOICE_DESIGN, proto.encode_to_vec()))
     } else {
@@ -116,6 +121,7 @@ fn encode_method_args(args: &Args) -> Result<(&'static str, Vec<u8>)> {
             top_k: Some(args.top_k),
             top_p: Some(args.top_p),
             seed: Some(args.seed),
+            crossfade_ms: args.crossfade_ms,
         };
         Ok((METHOD_PRESET_VOICE, proto.encode_to_vec()))
     }
