@@ -238,6 +238,10 @@ message TtsResult {
 
 ### 6.3 ストリーミング実行 (`begin_stream` / `receive_stream`)
 
+#### チャンク境界クロスフェード
+
+ストリーミング時、`preset_voice` / `voice_design` のチャンク境界には20msの余弦クロスフェードを適用し、デコーダーのチャンク独立デコードに起因する波形不連続を軽減する。`voice_clone` は単一チャンクの擬似ストリーミングのため対象外。
+
 #### ライフタイム制約
 
 qwen3-tts-rsの `StreamingSession<'a>` は `&'a Qwen3TTS` を借用するため、`begin_stream` で生成して `receive_stream` 間で保持することができない（`&mut self` による排他借用と競合する）。この問題を回避するため、専用スレッド + チャネルパターンを採用する。
