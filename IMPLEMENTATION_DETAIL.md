@@ -546,7 +546,36 @@ fn build_synthesis_options(
 
 ---
 
-## 10. TtsResult エンコード
+## 10. ストリーミングチャンク境界クロスフェード
+
+### 10.1 背景
+
+上流 qwen3-tts-rs の `StreamingSession::next_chunk()` は各チャンクを独立にデコードする（`Decoder12Hz` の self-attention / CausalConv1d 状態がチャンク間で引き継がれない）。このためチャンク境界で波形の不連続（音割れ）が発生する。
+
+### 10.2 設計
+
+`crossfade_chunks()` 関数により、前チャンクの末尾と現チャンクの先頭を余弦カーブで重ね合わせる。
+
+```
+t = 0.5 * (1 - cos(π * i / overlap))
+output[i] = prev_tail[i] * (1 - t) + current[i] * t
+```
+
+- **余弦カーブを選択した理由**: 端点で導関数=0となり、線形フェードより境界のポップ音が少ない
+- **20ms（24kHzで480サンプル）**: チャンク19200サンプル（800ms, chunk_frames=10）に対して約2.5%と十分小さく、音質への影響を最小化しつつ不連続を軽減する
+- **in-place処理**: 追加アロケーション不要。前チャンクの末尾のみ `Vec<f32>` で保持する
+
+### 10.3 適用対象
+
+| メソッド | 適用 | 理由 |
+|---|---|---|
+| `preset_voice` | 適用 | 真のストリーミング（複数チャンク） |
+| `voice_design` | 適用 | 真のストリーミング（複数チャンク） |
+| `voice_clone` | 対象外 | 単一チャンクの擬似ストリーミング（境界なし） |
+
+---
+
+## 11. TtsResult エンコード
 
 `AudioBuffer` の f32 サンプルを WAV に変換せず、raw f32 little-endian バイト列としてそのまま `audio_data` に格納する。WAV ヘッダ構築・量子化のオーバーヘッドを排除し、ロスレスでサンプルを受け渡す。
 
@@ -577,9 +606,9 @@ pub fn decode_audio_samples(audio_data: &[u8]) -> Vec<f32> {
 
 ---
 
-## 11. エラーハンドリング詳細
+## 12. エラーハンドリング詳細
 
-### 11.1 モデルバリアント検証
+### 12.1 モデルバリアント検証
 
 各メソッド実行前に `supports_*()` メソッドで事前チェックする:
 
@@ -589,7 +618,7 @@ pub fn decode_audio_samples(audio_data: &[u8]) -> Vec<f32> {
 | `voice_clone` | `supports_voice_cloning()` | "Loaded model does not support voice cloning. Use a Base model." |
 | `voice_design` | `supports_voice_design()` | "Loaded model does not support voice design. Use a VoiceDesign model." |
 
-### 11.2 入力バリデーション
+### 12.2 入力バリデーション
 
 | チェック | 条件 | エラーメッセージ |
 |---|---|---|
@@ -601,7 +630,7 @@ pub fn decode_audio_samples(audio_data: &[u8]) -> Vec<f32> {
 
 ---
 
-## 12. FFI エントリーポイント
+## 13. FFI エントリーポイント
 
 ```rust
 #[global_allocator]
@@ -622,9 +651,9 @@ pub extern "C" fn free_multi_method_plugin(ptr: Box<dyn MultiMethodPluginRunner 
 
 ---
 
-## 13. テスト戦略
+## 14. テスト戦略
 
-### 13.1 ユニットテスト（モデル不要）
+### 14.1 ユニットテスト（モデル不要）
 
 | テスト | 内容 |
 |---|---|
@@ -634,7 +663,7 @@ pub extern "C" fn free_multi_method_plugin(ptr: Box<dyn MultiMethodPluginRunner 
 | SynthesisOptions構築 | デフォルト値、カスタム値、型キャストの正確性検証 |
 | メタデータメソッド | `name()`, `description()`, `runner_settings_proto()`, `method_proto_map()`, `settings_schema()`, `method_json_schema_map()` の返却値検証 |
 
-### 13.2 統合テスト（モデル必要）
+### 14.2 統合テスト（モデル必要）
 
 `#[ignore]` アトリビュートを付与し、環境変数 `QWEN3_TTS_MODEL_PATH` が設定されている場合のみ実行する。
 
@@ -659,7 +688,7 @@ fn test_preset_voice_synthesis() {
 
 ---
 
-## 14. モジュール構成
+## 15. モジュール構成
 
 ```
 src/
@@ -682,4 +711,5 @@ src/
 - パース関数（`parse_preset_voice_args`, `parse_voice_clone_args`, `parse_voice_design_args`）
 - 合成実行関数（`run_preset_voice`, `run_voice_clone`, `run_voice_design`）
 - エンコード関数（`encode_tts_result`）
+- クロスフェード関数（`crossfade_chunks`）
 - ヘルパー関数（`build_synthesis_options`）
