@@ -21,6 +21,7 @@ mod tests {
             top_k: Some(30),
             top_p: Some(0.95),
             seed: Some(42),
+            crossfade_ms: Some(20.0),
         };
         let encoded = args.encode_to_vec();
         let decoded = PresetVoiceArgs::decode(encoded.as_slice()).unwrap();
@@ -63,6 +64,7 @@ mod tests {
             top_k: None,
             top_p: None,
             seed: Some(123),
+            crossfade_ms: None,
         };
         let encoded = args.encode_to_vec();
         let decoded = VoiceDesignArgs::decode(encoded.as_slice()).unwrap();
