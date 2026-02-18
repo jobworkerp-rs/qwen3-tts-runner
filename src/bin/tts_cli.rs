@@ -165,29 +165,24 @@ fn run_streaming(
     let mut sample_rate = 24000u32;
     let mut chunk_count = 0u32;
 
-    loop {
-        match plugin.receive_stream()? {
-            Some(data) => {
-                let tts_result = TtsResult::decode(data.as_slice())?;
-                anyhow::ensure!(
-                    tts_result.sample_format == proto_types::SAMPLE_FORMAT_F32LE,
-                    "Unsupported sample format: '{}' (expected '{}')",
-                    tts_result.sample_format,
-                    proto_types::SAMPLE_FORMAT_F32LE
-                );
-                sample_rate = tts_result.sample_rate;
-                let chunk_samples = decode_audio_samples(&tts_result.audio_data)?;
-                chunk_count += 1;
-                tracing::info!(
-                    "Received chunk {}: {} samples, duration={}ms",
-                    chunk_count,
-                    chunk_samples.len(),
-                    tts_result.duration_ms
-                );
-                all_samples.extend_from_slice(&chunk_samples);
-            }
-            None => break,
-        }
+    while let Some(data) = plugin.receive_stream()? {
+        let tts_result = TtsResult::decode(data.as_slice())?;
+        anyhow::ensure!(
+            tts_result.sample_format == proto_types::SAMPLE_FORMAT_F32LE,
+            "Unsupported sample format: '{}' (expected '{}')",
+            tts_result.sample_format,
+            proto_types::SAMPLE_FORMAT_F32LE
+        );
+        sample_rate = tts_result.sample_rate;
+        let chunk_samples = decode_audio_samples(&tts_result.audio_data)?;
+        chunk_count += 1;
+        tracing::info!(
+            "Received chunk {}: {} samples, duration={}ms",
+            chunk_count,
+            chunk_samples.len(),
+            tts_result.duration_ms
+        );
+        all_samples.extend_from_slice(&chunk_samples);
     }
 
     tracing::info!(

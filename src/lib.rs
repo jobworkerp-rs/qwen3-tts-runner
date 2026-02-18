@@ -20,7 +20,7 @@ use std::{
 #[cfg(not(feature = "cli"))]
 use std::alloc::System;
 
-use qwen3_tts::Qwen3TTS;
+use qwen3_tts::{AudioBuffer, Qwen3TTS};
 
 use crate::proto_types::*;
 
@@ -99,6 +99,61 @@ impl Qwen3TtsRunnerPlugin {
 impl Default for Qwen3TtsRunnerPlugin {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// Stream audio chunks with crossfade at boundaries.
+/// Trims overlap from non-final chunks so the receiver can simply concatenate.
+fn stream_with_crossfade(
+    session: impl Iterator<Item = anyhow::Result<AudioBuffer>>,
+    tx: &std::sync::mpsc::SyncSender<Option<Vec<u8>>>,
+    canceled: &AtomicBool,
+    crossfade_ms: f32,
+) {
+    let mut prev_tail: Vec<f32> = Vec::new();
+    let mut last_sample_rate: u32 = 24000;
+    for chunk_result in session {
+        if canceled.load(Ordering::SeqCst) {
+            break;
+        }
+        match chunk_result {
+            Ok(mut audio) => {
+                last_sample_rate = audio.sample_rate;
+                if !prev_tail.is_empty() && crossfade_ms > 0.0 {
+                    tts::crossfade_chunks(
+                        &prev_tail,
+                        &mut audio.samples,
+                        audio.sample_rate,
+                        crossfade_ms,
+                    );
+                }
+                if crossfade_ms > 0.0 {
+                    let tail_len = ((audio.sample_rate as f32 * crossfade_ms / 1000.0) as usize)
+                        .min(audio.samples.len());
+                    // Retain tail for next crossfade
+                    prev_tail = audio.samples[audio.samples.len() - tail_len..].to_vec();
+                    // Trim tail from output to avoid overlap duplication
+                    audio.samples.truncate(audio.samples.len() - tail_len);
+                }
+                if audio.samples.is_empty() {
+                    continue;
+                }
+                let encoded = tts::encode_tts_result(&audio);
+                if tx.send(Some(encoded)).is_err() {
+                    break;
+                }
+            }
+            Err(e) => {
+                tracing::error!("Streaming chunk error: {}", e);
+                break;
+            }
+        }
+    }
+    // Flush retained tail as the final piece
+    if !prev_tail.is_empty() {
+        let audio = AudioBuffer::new(prev_tail, last_sample_rate);
+        let encoded = tts::encode_tts_result(&audio);
+        let _ = tx.send(Some(encoded));
     }
 }
 
@@ -206,42 +261,7 @@ impl MultiMethodPluginRunner for Qwen3TtsRunnerPlugin {
                         req.options,
                     ) {
                         Ok(session) => {
-                            let mut prev_tail: Vec<f32> = Vec::new();
-                            for chunk_result in session {
-                                if canceled.load(Ordering::SeqCst) {
-                                    break;
-                                }
-                                match chunk_result {
-                                    Ok(mut audio) => {
-                                        if !prev_tail.is_empty() && crossfade_ms > 0.0 {
-                                            tts::crossfade_chunks(
-                                                &prev_tail,
-                                                &mut audio.samples,
-                                                audio.sample_rate,
-                                                crossfade_ms,
-                                            );
-                                        }
-                                        if crossfade_ms > 0.0 {
-                                            let tail_len = ((audio.sample_rate as f32
-                                                * crossfade_ms
-                                                / 1000.0)
-                                                as usize)
-                                                .min(audio.samples.len());
-                                            prev_tail = audio.samples
-                                                [audio.samples.len() - tail_len..]
-                                                .to_vec();
-                                        }
-                                        let encoded = tts::encode_tts_result(&audio);
-                                        if tx.send(Some(encoded)).is_err() {
-                                            break;
-                                        }
-                                    }
-                                    Err(e) => {
-                                        tracing::error!("Streaming chunk error: {}", e);
-                                        break;
-                                    }
-                                }
-                            }
+                            stream_with_crossfade(session, &tx, &canceled, crossfade_ms);
                         }
                         Err(e) => {
                             tracing::error!("Failed to start streaming session: {}", e);
@@ -288,42 +308,7 @@ impl MultiMethodPluginRunner for Qwen3TtsRunnerPlugin {
                         req.options,
                     ) {
                         Ok(session) => {
-                            let mut prev_tail: Vec<f32> = Vec::new();
-                            for chunk_result in session {
-                                if canceled.load(Ordering::SeqCst) {
-                                    break;
-                                }
-                                match chunk_result {
-                                    Ok(mut audio) => {
-                                        if !prev_tail.is_empty() && crossfade_ms > 0.0 {
-                                            tts::crossfade_chunks(
-                                                &prev_tail,
-                                                &mut audio.samples,
-                                                audio.sample_rate,
-                                                crossfade_ms,
-                                            );
-                                        }
-                                        if crossfade_ms > 0.0 {
-                                            let tail_len = ((audio.sample_rate as f32
-                                                * crossfade_ms
-                                                / 1000.0)
-                                                as usize)
-                                                .min(audio.samples.len());
-                                            prev_tail = audio.samples
-                                                [audio.samples.len() - tail_len..]
-                                                .to_vec();
-                                        }
-                                        let encoded = tts::encode_tts_result(&audio);
-                                        if tx.send(Some(encoded)).is_err() {
-                                            break;
-                                        }
-                                    }
-                                    Err(e) => {
-                                        tracing::error!("Streaming chunk error: {}", e);
-                                        break;
-                                    }
-                                }
-                            }
+                            stream_with_crossfade(session, &tx, &canceled, crossfade_ms);
                         }
                         Err(e) => {
                             tracing::error!("Failed to start streaming session: {}", e);

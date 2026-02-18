@@ -66,7 +66,10 @@ pub fn parse_preset_voice_args(arg: &[u8], chunk_frames: usize) -> Result<Preset
         chunk_frames,
     );
 
-    let crossfade_ms = args.crossfade_ms.unwrap_or(DEFAULT_CROSSFADE_MS);
+    let crossfade_ms = args
+        .crossfade_ms
+        .unwrap_or(DEFAULT_CROSSFADE_MS)
+        .clamp(0.0, 100.0);
 
     Ok(PresetVoiceRequest {
         text: args.text,
@@ -140,7 +143,10 @@ pub fn parse_voice_design_args(arg: &[u8], chunk_frames: usize) -> Result<VoiceD
         chunk_frames,
     );
 
-    let crossfade_ms = args.crossfade_ms.unwrap_or(DEFAULT_CROSSFADE_MS);
+    let crossfade_ms = args
+        .crossfade_ms
+        .unwrap_or(DEFAULT_CROSSFADE_MS)
+        .clamp(0.0, 100.0);
 
     Ok(VoiceDesignRequest {
         text: args.text,
@@ -244,7 +250,8 @@ pub fn crossfade_chunks(
     }
     let overlap = ((sample_rate as f32 * crossfade_ms / 1000.0) as usize)
         .min(prev_tail.len())
-        .min(current_samples.len());
+        .min(current_samples.len())
+        .min(current_samples.len() / 2); // cap at 50% of chunk to prevent excessive overlap
     if overlap == 0 {
         return 0;
     }
@@ -281,6 +288,8 @@ fn build_synthesis_options(
     opts.chunk_frames = chunk_frames;
     // Estimate max_new_tokens from text length to avoid OOM on large KV caches.
     // ~12 frames per character + padding; clamped by max_length in to_gen_config().
+    // NOTE: CJK characters may require more frames per character (~20+).
+    // This heuristic may cause premature truncation for CJK-heavy text.
     opts.max_new_tokens = Some(text.chars().count() * 12 + 64);
     opts
 }
@@ -414,7 +423,8 @@ mod tests {
         let sample_rate = 24000;
         let overlap = (sample_rate as f32 * DEFAULT_CROSSFADE_MS / 1000.0) as usize; // 480
         let prev_tail: Vec<f32> = vec![1.0; overlap];
-        let mut current: Vec<f32> = vec![0.0; overlap + 100];
+        // current must be >= 2*overlap so the 50% cap doesn't reduce effective overlap
+        let mut current: Vec<f32> = vec![0.0; overlap * 3];
 
         let result = crossfade_chunks(&prev_tail, &mut current, sample_rate, DEFAULT_CROSSFADE_MS);
         assert_eq!(result, overlap);
@@ -439,9 +449,9 @@ mod tests {
     fn test_crossfade_short_chunk_clamps() {
         let prev_tail = vec![1.0; 10];
         let mut current = vec![0.0; 5];
-        // overlap is min(480, 10, 5) = 5
+        // overlap is min(480, 10, 5, 2) = 2 (50% cap of chunk len 5)
         let result = crossfade_chunks(&prev_tail, &mut current, 24000, DEFAULT_CROSSFADE_MS);
-        assert_eq!(result, 5);
+        assert_eq!(result, 2);
     }
 
     #[test]
@@ -492,5 +502,87 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("Instruct text must not be empty"));
+    }
+
+    #[test]
+    fn test_crossfade_cosine_midpoint() {
+        let sample_rate = 24000;
+        let overlap = (sample_rate as f32 * DEFAULT_CROSSFADE_MS / 1000.0) as usize;
+        let prev_tail: Vec<f32> = vec![1.0; overlap];
+        let mut current: Vec<f32> = vec![0.0; overlap * 3];
+
+        crossfade_chunks(&prev_tail, &mut current, sample_rate, DEFAULT_CROSSFADE_MS);
+
+        // At midpoint, t = 0.5, so output ≈ 0.5 * prev + 0.5 * current = 0.5
+        let mid = overlap / 2;
+        assert!(
+            (current[mid] - 0.5).abs() < 0.05,
+            "midpoint should be ~0.5, got {}",
+            current[mid]
+        );
+    }
+
+    #[test]
+    fn test_two_chunk_crossfade_no_overlap_in_output() {
+        let sr = 24000u32;
+        let ms = DEFAULT_CROSSFADE_MS;
+        let tail_len = (sr as f32 * ms / 1000.0) as usize; // 480
+
+        // Chunk 1: 1000 samples of 1.0
+        let chunk1 = vec![1.0f32; 1000];
+        // Chunk 2: 1000 samples of -1.0
+        let mut chunk2 = vec![-1.0f32; 1000];
+
+        // Save tail from chunk1
+        let prev_tail = chunk1[chunk1.len() - tail_len..].to_vec();
+        // Trim chunk1
+        let trimmed1 = &chunk1[..chunk1.len() - tail_len]; // 520 samples
+
+        // Apply crossfade to chunk2
+        crossfade_chunks(&prev_tail, &mut chunk2, sr, ms);
+        // Save tail from chunk2, trim
+        let prev_tail2 = chunk2[chunk2.len() - tail_len..].to_vec();
+        let trimmed2 = &chunk2[..chunk2.len() - tail_len]; // 520 samples
+
+        // Concatenate: trimmed1 + trimmed2 + prev_tail2 (flush)
+        let total_len = trimmed1.len() + trimmed2.len() + prev_tail2.len();
+        // 2 chunks of 1000 minus 1 overlap region = 2000 - tail_len
+        assert_eq!(
+            total_len,
+            chunk1.len() + chunk2.len() - tail_len,
+            "total output should be original samples minus one overlap region"
+        );
+    }
+
+    #[test]
+    fn test_crossfade_ms_clamped_in_parse() {
+        let args = PresetVoiceArgs {
+            text: "Hello".to_string(),
+            speaker: None,
+            language: None,
+            temperature: None,
+            top_k: None,
+            top_p: None,
+            seed: None,
+            crossfade_ms: Some(999.0),
+        };
+        let encoded = args.encode_to_vec();
+        let req = parse_preset_voice_args(&encoded, 10).unwrap();
+        assert!(
+            req.crossfade_ms <= 100.0,
+            "crossfade_ms should be clamped to 100.0, got {}",
+            req.crossfade_ms
+        );
+    }
+
+    #[test]
+    fn test_crossfade_50_percent_cap() {
+        // With chunk of 6 samples and large overlap request, cap at 50%
+        let prev_tail = vec![1.0; 100];
+        let mut current = vec![0.0; 6];
+        // Requested overlap would be 480 samples at 24kHz/20ms, but chunk is only 6
+        // min(480, 100, 6, 3) = 3
+        let result = crossfade_chunks(&prev_tail, &mut current, 24000, DEFAULT_CROSSFADE_MS);
+        assert_eq!(result, 3, "overlap should be capped at 50% of chunk length");
     }
 }
