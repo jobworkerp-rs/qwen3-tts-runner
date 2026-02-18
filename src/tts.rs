@@ -58,6 +58,7 @@ pub fn parse_preset_voice_args(arg: &[u8], chunk_frames: usize) -> Result<Preset
         .map_err(|e: anyhow::Error| anyhow!("{}", e))?;
 
     let options = build_synthesis_options(
+        &args.text,
         args.temperature,
         args.top_k,
         args.top_p,
@@ -95,6 +96,7 @@ pub fn parse_voice_clone_args(arg: &[u8], chunk_frames: usize) -> Result<VoiceCl
         .map_err(|e: anyhow::Error| anyhow!("{}", e))?;
 
     let options = build_synthesis_options(
+        &args.text,
         args.temperature,
         args.top_k,
         args.top_p,
@@ -130,6 +132,7 @@ pub fn parse_voice_design_args(arg: &[u8], chunk_frames: usize) -> Result<VoiceD
         .map_err(|e: anyhow::Error| anyhow!("{}", e))?;
 
     let options = build_synthesis_options(
+        &args.text,
         args.temperature,
         args.top_k,
         args.top_p,
@@ -257,6 +260,7 @@ pub fn crossfade_chunks(
 // --- Internal helpers ---
 
 fn build_synthesis_options(
+    text: &str,
     temperature: Option<f32>,
     top_k: Option<u32>,
     top_p: Option<f32>,
@@ -275,6 +279,9 @@ fn build_synthesis_options(
     }
     opts.seed = seed;
     opts.chunk_frames = chunk_frames;
+    // Estimate max_new_tokens from text length to avoid OOM on large KV caches.
+    // ~12 frames per character + padding; clamped by max_length in to_gen_config().
+    opts.max_new_tokens = Some(text.chars().count() * 12 + 64);
     opts
 }
 
@@ -284,23 +291,25 @@ mod tests {
 
     #[test]
     fn test_build_synthesis_options_defaults() {
-        let opts = build_synthesis_options(None, None, None, None, 10);
+        let opts = build_synthesis_options("hello", None, None, None, None, 10);
         let default_opts = SynthesisOptions::default();
         assert_eq!(opts.temperature, default_opts.temperature);
         assert_eq!(opts.top_k, default_opts.top_k);
         assert_eq!(opts.top_p, default_opts.top_p);
         assert_eq!(opts.seed, None);
         assert_eq!(opts.chunk_frames, 10);
+        assert_eq!(opts.max_new_tokens, Some(5 * 12 + 64));
     }
 
     #[test]
     fn test_build_synthesis_options_custom() {
-        let opts = build_synthesis_options(Some(0.7), Some(30), Some(0.85), Some(42), 20);
+        let opts = build_synthesis_options("test text", Some(0.7), Some(30), Some(0.85), Some(42), 20);
         assert!((opts.temperature - 0.7).abs() < 1e-6);
         assert_eq!(opts.top_k, 30);
         assert!((opts.top_p - 0.85).abs() < 1e-4);
         assert_eq!(opts.seed, Some(42));
         assert_eq!(opts.chunk_frames, 20);
+        assert_eq!(opts.max_new_tokens, Some(9 * 12 + 64));
     }
 
     #[test]
