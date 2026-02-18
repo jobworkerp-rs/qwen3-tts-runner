@@ -25,7 +25,7 @@ cli = ["dep:clap", "dep:tracing-subscriber"]
 
 [dependencies]
 jobworkerp-client = { git = "https://github.com/sutr-app/jobworkerp-client-rs.git", branch = "main" }
-qwen3-tts = { git = "https://github.com/TrevorS/qwen3-tts-rs.git", rev = "711ceee" }
+qwen3-tts = { path = "qwen3-tts-rs" }
 prost = "0.14"
 anyhow = "1.0"
 serde = { version = "1", features = ["derive"] }
@@ -43,7 +43,7 @@ prost-build = "0.14"
 **設計判断:**
 - `crate-type = ["cdylib", "lib"]`: FFIプラグインとして動的ライブラリを出力しつつ、`lib` でユニットテストも可能にする
 - `edition = "2024"`: 最新のRustエディション
-- `qwen3-tts` は git 参照（rev 固定）
+- `qwen3-tts` は git サブモジュールとして `qwen3-tts-rs/` ディレクトリにローカル参照
 - `clap` / `tracing-subscriber` は `cli` feature で条件付き依存（cdylib ビルド時のコンパイル時間削減）
 - `tokio` / `futures` / `async-stream` は不要（ストリーミングは `std::thread` + `std::sync::mpsc` で実装）
 

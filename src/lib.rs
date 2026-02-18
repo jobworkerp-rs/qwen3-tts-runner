@@ -2,7 +2,7 @@ pub mod proto_types;
 pub mod tts;
 pub mod wav_util;
 
-use anyhow::{anyhow, Result};
+use anyhow::{Result, anyhow};
 use jobworkerp_client::{
     jobworkerp::data::{MethodJsonSchema, MethodSchema, StreamingOutputType},
     plugins::MultiMethodPluginRunner,
@@ -10,9 +10,9 @@ use jobworkerp_client::{
 use std::{
     collections::HashMap,
     sync::{
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
         mpsc::Receiver,
-        Arc, Mutex,
     },
     thread::JoinHandle,
 };
@@ -20,7 +20,7 @@ use std::{
 #[cfg(not(feature = "cli"))]
 use std::alloc::System;
 
-use qwen3_tts::Qwen3TTS;
+use qwen3_tts::{AudioBuffer, Qwen3TTS};
 
 use crate::proto_types::*;
 
@@ -102,6 +102,63 @@ impl Default for Qwen3TtsRunnerPlugin {
     }
 }
 
+/// Stream audio chunks with crossfade at boundaries.
+/// Trims overlap from non-final chunks so the receiver can simply concatenate.
+fn stream_with_crossfade(
+    session: impl Iterator<Item = anyhow::Result<AudioBuffer>>,
+    tx: &std::sync::mpsc::SyncSender<Option<Vec<u8>>>,
+    canceled: &AtomicBool,
+    crossfade_ms: f32,
+) {
+    let mut prev_tail: Vec<f32> = Vec::new();
+    let mut last_sample_rate: u32 = 24000;
+    for chunk_result in session {
+        if canceled.load(Ordering::SeqCst) {
+            break;
+        }
+        match chunk_result {
+            Ok(mut audio) => {
+                last_sample_rate = audio.sample_rate;
+                if !prev_tail.is_empty() && crossfade_ms > 0.0 {
+                    tts::crossfade_chunks(
+                        &prev_tail,
+                        &mut audio.samples,
+                        audio.sample_rate,
+                        crossfade_ms,
+                    );
+                }
+                if crossfade_ms > 0.0 {
+                    // Apply same 50% cap as crossfade_chunks to keep tail/overlap in sync
+                    let tail_len = ((audio.sample_rate as f32 * crossfade_ms / 1000.0) as usize)
+                        .min(audio.samples.len())
+                        .min(audio.samples.len() / 2);
+                    // Retain tail for next crossfade
+                    prev_tail = audio.samples[audio.samples.len() - tail_len..].to_vec();
+                    // Trim tail from output to avoid overlap duplication
+                    audio.samples.truncate(audio.samples.len() - tail_len);
+                }
+                if audio.samples.is_empty() {
+                    continue;
+                }
+                let encoded = tts::encode_tts_result(&audio);
+                if tx.send(Some(encoded)).is_err() {
+                    break;
+                }
+            }
+            Err(e) => {
+                tracing::error!("Streaming chunk error: {}", e);
+                break;
+            }
+        }
+    }
+    // Flush retained tail as the final piece
+    if !prev_tail.is_empty() {
+        let audio = AudioBuffer::new(prev_tail, last_sample_rate);
+        let encoded = tts::encode_tts_result(&audio);
+        let _ = tx.send(Some(encoded));
+    }
+}
+
 impl MultiMethodPluginRunner for Qwen3TtsRunnerPlugin {
     fn name(&self) -> String {
         "Qwen3TtsRunner".to_string()
@@ -126,10 +183,7 @@ impl MultiMethodPluginRunner for Qwen3TtsRunnerPlugin {
             self.chunk_frames = cf as usize;
         }
 
-        tracing::info!(
-            "Qwen3TtsRunner loaded model from: {}",
-            settings.model_path
-        );
+        tracing::info!("Qwen3TtsRunner loaded model from: {}", settings.model_path);
         Ok(())
     }
 
@@ -206,42 +260,7 @@ impl MultiMethodPluginRunner for Qwen3TtsRunnerPlugin {
                         req.options,
                     ) {
                         Ok(session) => {
-                            let mut prev_tail: Vec<f32> = Vec::new();
-                            for chunk_result in session {
-                                if canceled.load(Ordering::SeqCst) {
-                                    break;
-                                }
-                                match chunk_result {
-                                    Ok(mut audio) => {
-                                        if !prev_tail.is_empty() && crossfade_ms > 0.0 {
-                                            tts::crossfade_chunks(
-                                                &prev_tail,
-                                                &mut audio.samples,
-                                                audio.sample_rate,
-                                                crossfade_ms,
-                                            );
-                                        }
-                                        if crossfade_ms > 0.0 {
-                                            let tail_len = ((audio.sample_rate as f32
-                                                * crossfade_ms
-                                                / 1000.0)
-                                                as usize)
-                                                .min(audio.samples.len());
-                                            prev_tail = audio.samples
-                                                [audio.samples.len() - tail_len..]
-                                                .to_vec();
-                                        }
-                                        let encoded = tts::encode_tts_result(&audio);
-                                        if tx.send(Some(encoded)).is_err() {
-                                            break;
-                                        }
-                                    }
-                                    Err(e) => {
-                                        tracing::error!("Streaming chunk error: {}", e);
-                                        break;
-                                    }
-                                }
-                            }
+                            stream_with_crossfade(session, &tx, &canceled, crossfade_ms);
                         }
                         Err(e) => {
                             tracing::error!("Failed to start streaming session: {}", e);
@@ -250,7 +269,10 @@ impl MultiMethodPluginRunner for Qwen3TtsRunnerPlugin {
                     let _ = tx.send(None);
                 });
 
-                *self.stream_receiver.lock().unwrap_or_else(|e| e.into_inner()) = Some(rx);
+                *self
+                    .stream_receiver
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(rx);
                 self.stream_thread = Some(handle);
             }
 
@@ -271,7 +293,10 @@ impl MultiMethodPluginRunner for Qwen3TtsRunnerPlugin {
                     let _ = tx.send(None);
                 });
 
-                *self.stream_receiver.lock().unwrap_or_else(|e| e.into_inner()) = Some(rx);
+                *self
+                    .stream_receiver
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(rx);
                 self.stream_thread = Some(handle);
             }
 
@@ -288,42 +313,7 @@ impl MultiMethodPluginRunner for Qwen3TtsRunnerPlugin {
                         req.options,
                     ) {
                         Ok(session) => {
-                            let mut prev_tail: Vec<f32> = Vec::new();
-                            for chunk_result in session {
-                                if canceled.load(Ordering::SeqCst) {
-                                    break;
-                                }
-                                match chunk_result {
-                                    Ok(mut audio) => {
-                                        if !prev_tail.is_empty() && crossfade_ms > 0.0 {
-                                            tts::crossfade_chunks(
-                                                &prev_tail,
-                                                &mut audio.samples,
-                                                audio.sample_rate,
-                                                crossfade_ms,
-                                            );
-                                        }
-                                        if crossfade_ms > 0.0 {
-                                            let tail_len = ((audio.sample_rate as f32
-                                                * crossfade_ms
-                                                / 1000.0)
-                                                as usize)
-                                                .min(audio.samples.len());
-                                            prev_tail = audio.samples
-                                                [audio.samples.len() - tail_len..]
-                                                .to_vec();
-                                        }
-                                        let encoded = tts::encode_tts_result(&audio);
-                                        if tx.send(Some(encoded)).is_err() {
-                                            break;
-                                        }
-                                    }
-                                    Err(e) => {
-                                        tracing::error!("Streaming chunk error: {}", e);
-                                        break;
-                                    }
-                                }
-                            }
+                            stream_with_crossfade(session, &tx, &canceled, crossfade_ms);
                         }
                         Err(e) => {
                             tracing::error!("Failed to start streaming session: {}", e);
@@ -332,7 +322,10 @@ impl MultiMethodPluginRunner for Qwen3TtsRunnerPlugin {
                     let _ = tx.send(None);
                 });
 
-                *self.stream_receiver.lock().unwrap_or_else(|e| e.into_inner()) = Some(rx);
+                *self
+                    .stream_receiver
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(rx);
                 self.stream_thread = Some(handle);
             }
 
@@ -352,7 +345,10 @@ impl MultiMethodPluginRunner for Qwen3TtsRunnerPlugin {
 
     fn receive_stream(&mut self) -> Result<Option<Vec<u8>>> {
         let rx = {
-            let mut guard = self.stream_receiver.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = self
+                .stream_receiver
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             match guard.take() {
                 Some(rx) => rx,
                 None => return Ok(None),
@@ -361,7 +357,10 @@ impl MultiMethodPluginRunner for Qwen3TtsRunnerPlugin {
         // Mutex is released here — no deadlock risk during blocking recv
         match rx.recv() {
             Ok(Some(data)) => {
-                *self.stream_receiver.lock().unwrap_or_else(|e| e.into_inner()) = Some(rx);
+                *self
+                    .stream_receiver
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(rx);
                 Ok(Some(data))
             }
             Ok(None) | Err(_) => {
@@ -402,6 +401,7 @@ impl MultiMethodPluginRunner for Qwen3TtsRunnerPlugin {
                 result_proto: result_proto.clone(),
                 description: Some("Preset speaker voice synthesis".to_string()),
                 output_type: StreamingOutputType::Both as i32,
+                ..Default::default()
             },
         );
 
@@ -412,6 +412,7 @@ impl MultiMethodPluginRunner for Qwen3TtsRunnerPlugin {
                 result_proto: result_proto.clone(),
                 description: Some("Voice cloning from reference audio".to_string()),
                 output_type: StreamingOutputType::Both as i32,
+                ..Default::default()
             },
         );
 
@@ -422,6 +423,7 @@ impl MultiMethodPluginRunner for Qwen3TtsRunnerPlugin {
                 result_proto,
                 description: Some("Voice design from text description".to_string()),
                 output_type: StreamingOutputType::Both as i32,
+                ..Default::default()
             },
         );
 
@@ -438,6 +440,7 @@ impl MultiMethodPluginRunner for Qwen3TtsRunnerPlugin {
                 args_schema: serde_json::to_string(&schemars::schema_for!(PresetVoiceArgs))
                     .unwrap_or_default(),
                 result_schema: result_schema.clone(),
+                ..Default::default()
             },
         );
 
@@ -447,6 +450,7 @@ impl MultiMethodPluginRunner for Qwen3TtsRunnerPlugin {
                 args_schema: serde_json::to_string(&schemars::schema_for!(VoiceCloneArgs))
                     .unwrap_or_default(),
                 result_schema: result_schema.clone(),
+                ..Default::default()
             },
         );
 
@@ -456,6 +460,7 @@ impl MultiMethodPluginRunner for Qwen3TtsRunnerPlugin {
                 args_schema: serde_json::to_string(&schemars::schema_for!(VoiceDesignArgs))
                     .unwrap_or_default(),
                 result_schema,
+                ..Default::default()
             },
         );
 
@@ -470,7 +475,6 @@ impl MultiMethodPluginRunner for Qwen3TtsRunnerPlugin {
         })
     }
 }
-
 
 #[cfg(test)]
 mod tests {
