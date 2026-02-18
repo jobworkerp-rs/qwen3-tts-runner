@@ -266,6 +266,17 @@ pub fn crossfade_chunks(
 
 // --- Internal helpers ---
 
+fn is_cjk(c: char) -> bool {
+    matches!(
+        c,
+        '\u{4E00}'..='\u{9FFF}'   // CJK Unified Ideographs
+        | '\u{3400}'..='\u{4DBF}' // CJK Unified Ideographs Extension A
+        | '\u{3040}'..='\u{309F}' // Hiragana
+        | '\u{30A0}'..='\u{30FF}' // Katakana
+        | '\u{AC00}'..='\u{D7AF}' // Hangul Syllables
+    )
+}
+
 fn build_synthesis_options(
     text: &str,
     temperature: Option<f32>,
@@ -287,10 +298,11 @@ fn build_synthesis_options(
     opts.seed = seed;
     opts.chunk_frames = chunk_frames;
     // Estimate max_new_tokens from text length to avoid OOM on large KV caches.
-    // ~12 frames per character + padding; clamped by max_length in to_gen_config().
-    // NOTE: CJK characters may require more frames per character (~20+).
-    // This heuristic may cause premature truncation for CJK-heavy text.
-    opts.max_new_tokens = Some(text.chars().count() * 12 + 64);
+    // CJK characters produce ~2x more audio frames than Latin characters.
+    // Clamped by max_length in to_gen_config().
+    let cjk_count = text.chars().filter(|c| is_cjk(*c)).count();
+    let non_cjk_count = text.chars().count() - cjk_count;
+    opts.max_new_tokens = Some(non_cjk_count * 12 + cjk_count * 24 + 64);
     opts
 }
 
@@ -319,6 +331,31 @@ mod tests {
         assert_eq!(opts.seed, Some(42));
         assert_eq!(opts.chunk_frames, 20);
         assert_eq!(opts.max_new_tokens, Some(9 * 12 + 64));
+    }
+
+    #[test]
+    fn test_build_synthesis_options_cjk() {
+        // "こんにちは" = 5 CJK chars (Hiragana)
+        let opts = build_synthesis_options("こんにちは", None, None, None, None, 10);
+        assert_eq!(opts.max_new_tokens, Some(5 * 24 + 64));
+    }
+
+    #[test]
+    fn test_build_synthesis_options_mixed() {
+        // "Hello世界" = 5 non-CJK + 2 CJK
+        let opts = build_synthesis_options("Hello世界", None, None, None, None, 10);
+        assert_eq!(opts.max_new_tokens, Some(5 * 12 + 2 * 24 + 64));
+    }
+
+    #[test]
+    fn test_is_cjk() {
+        assert!(is_cjk('漢'));
+        assert!(is_cjk('あ'));
+        assert!(is_cjk('ア'));
+        assert!(is_cjk('한'));
+        assert!(!is_cjk('A'));
+        assert!(!is_cjk('1'));
+        assert!(!is_cjk(' '));
     }
 
     #[test]

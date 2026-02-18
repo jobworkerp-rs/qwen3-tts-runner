@@ -128,8 +128,10 @@ fn stream_with_crossfade(
                     );
                 }
                 if crossfade_ms > 0.0 {
+                    // Apply same 50% cap as crossfade_chunks to keep tail/overlap in sync
                     let tail_len = ((audio.sample_rate as f32 * crossfade_ms / 1000.0) as usize)
-                        .min(audio.samples.len());
+                        .min(audio.samples.len())
+                        .min(audio.samples.len() / 2);
                     // Retain tail for next crossfade
                     prev_tail = audio.samples[audio.samples.len() - tail_len..].to_vec();
                     // Trim tail from output to avoid overlap duplication
