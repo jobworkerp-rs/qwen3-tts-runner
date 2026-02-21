@@ -21,7 +21,7 @@ cli = ["dep:clap", "dep:tracing-subscriber"]
 
 [dependencies]
 jobworkerp-client = { git = "https://github.com/sutr-app/jobworkerp-client-rs.git", branch = "main" }
-qwen3-tts = { git = "https://github.com/TrevorS/qwen3-tts-rs.git", rev = "ce382fb" }
+qwen3-tts = { path = "qwen3-tts-rs" }
 prost = "0.14"
 anyhow = "1.0"
 serde = { version = "1", features = ["derive"] }

@@ -9,4 +9,5 @@ message PresetVoiceArgs {
   optional uint32 top_k = 5;
   optional float top_p = 6;
   optional uint64 seed = 7;
+  optional float crossfade_ms = 8;
 }

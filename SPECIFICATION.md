@@ -42,6 +42,7 @@
 | `top_k` | uint32 | 任意 | Top-kサンプリング（デフォルト: 50） |
 | `top_p` | float | 任意 | Nucleus sampling（デフォルト: 0.9） |
 | `seed` | uint64 | 任意 | 再現性のためのシード |
+| `crossfade_ms` | float | 任意 | ストリーミング時チャンク境界のクロスフェード長（ms、デフォルト: 20.0、0で無効化） |
 
 > **型変換注記**: Proto定義の `temperature` (float/f32)、`top_k` (uint32) は、qwen3-tts-rs の `SynthesisOptions` では `temperature: f64`、`top_k: usize` であるため、実装時にキャスト（`as f64`、`as usize`）が必要。`top_p` も同様に `f64` へキャストする。
 
@@ -95,6 +96,7 @@
 | `top_k` | uint32 | 任意 | Top-kサンプリング（デフォルト: 50） |
 | `top_p` | float | 任意 | Nucleus sampling（デフォルト: 0.9） |
 | `seed` | uint64 | 任意 | 再現性のためのシード |
+| `crossfade_ms` | float | 任意 | ストリーミング時チャンク境界のクロスフェード長（ms、デフォルト: 20.0、0で無効化） |
 
 **instruct記述例:**
 - `"A cheerful young female voice with high pitch"`
@@ -171,6 +173,7 @@ message PresetVoiceArgs {
   optional uint32 top_k = 5;
   optional float top_p = 6;
   optional uint64 seed = 7;
+  optional float crossfade_ms = 8;
 }
 ```
 
@@ -206,6 +209,7 @@ message VoiceDesignArgs {
   optional uint32 top_k = 5;
   optional float top_p = 6;
   optional uint64 seed = 7;
+  optional float crossfade_ms = 8;
 }
 ```
 
@@ -238,6 +242,10 @@ message TtsResult {
 
 ### 6.3 ストリーミング実行 (`begin_stream` / `receive_stream`)
 
+#### チャンク境界クロスフェード
+
+ストリーミング時、`preset_voice` / `voice_design` のチャンク境界には20msの余弦クロスフェードを適用し、デコーダーのチャンク独立デコードに起因する波形不連続を軽減する。`voice_clone` は単一チャンクの擬似ストリーミングのため対象外。
+
 #### ライフタイム制約
 
 qwen3-tts-rsの `StreamingSession<'a>` は `&'a Qwen3TTS` を借用するため、`begin_stream` で生成して `receive_stream` 間で保持することができない（`&mut self` による排他借用と競合する）。この問題を回避するため、専用スレッド + チャネルパターンを採用する。
@@ -249,8 +257,9 @@ qwen3-tts-rsの `StreamingSession<'a>` は `&'a Qwen3TTS` を借用するため�
 2. `std::thread::spawn` で専用合成スレッドを起動
 3. `std::sync::mpsc::sync_channel(2)` で `Sender<Option<Vec<u8>>>` / `Receiver` を作成
 4. 合成スレッド内でモデルへのアクセスと `StreamingSession` のライフタイムを閉じる:
-   - **`preset_voice`**: `synthesize_streaming()` → `StreamingSession` のイテレータからチャンクごとに `AudioBuffer` → WAVバイト列 → `TtsResult` → `Sender::send(Some(bytes))`
-   - **`voice_clone`** / **`voice_design`**: 全体合成 → 結果を単一チャンク → `Sender::send(Some(bytes))`
+   - **`preset_voice`**: `synthesize_streaming()` → チャンクごとの真のストリーミング
+   - **`voice_design`**: `synthesize_voice_design_streaming()` → チャンクごとの真のストリーミング（`preset_voice` と同パターン）
+   - **`voice_clone`**: 全体合成 → 単一チャンクの擬似ストリーミング
 5. 合成完了後: `Sender::send(None)` でストリーム終了を通知
 6. `Receiver` と `JoinHandle` をプラグイン構造体に保存
 
@@ -260,7 +269,7 @@ qwen3-tts-rsの `StreamingSession<'a>` は `&'a Qwen3TTS` を借用するため�
 3. `None` → `Ok(None)` を返却（ストリーム終了）
 4. チャネル切断時 → `Ok(None)` を返却
 
-> **注意:** qwen3-tts-rsの `synthesize_streaming()` は現時点でプリセットスピーカーモードのみ対応している。voice_clone / voice_design についてはストリーミングAPIが利用可能になった時点で真のストリーミング対応に移行する。それまでは擬似ストリーミング（全体合成後に単一チャンク返却）で対応する。
+> **注意:** `voice_clone` についてはqwen3-tts-rsにストリーミングAPIが提供されていないため、擬似ストリーミング（全体合成後に単一チャンク返却）で対応する。
 
 ### 6.4 キャンセル
 

@@ -20,7 +20,7 @@ use std::{
 #[cfg(not(feature = "cli"))]
 use std::alloc::System;
 
-use qwen3_tts::Qwen3TTS;
+use qwen3_tts::{AudioBuffer, Qwen3TTS};
 
 use crate::proto_types::*;
 
@@ -99,6 +99,63 @@ impl Qwen3TtsRunnerPlugin {
 impl Default for Qwen3TtsRunnerPlugin {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// Stream audio chunks with crossfade at boundaries.
+/// Trims overlap from non-final chunks so the receiver can simply concatenate.
+fn stream_with_crossfade(
+    session: impl Iterator<Item = anyhow::Result<AudioBuffer>>,
+    tx: &std::sync::mpsc::SyncSender<Option<Vec<u8>>>,
+    canceled: &AtomicBool,
+    crossfade_ms: f32,
+) {
+    let mut prev_tail: Vec<f32> = Vec::new();
+    let mut last_sample_rate: u32 = 24000;
+    for chunk_result in session {
+        if canceled.load(Ordering::SeqCst) {
+            break;
+        }
+        match chunk_result {
+            Ok(mut audio) => {
+                last_sample_rate = audio.sample_rate;
+                if !prev_tail.is_empty() && crossfade_ms > 0.0 {
+                    tts::crossfade_chunks(
+                        &prev_tail,
+                        &mut audio.samples,
+                        audio.sample_rate,
+                        crossfade_ms,
+                    );
+                }
+                if crossfade_ms > 0.0 {
+                    // Apply same 50% cap as crossfade_chunks to keep tail/overlap in sync
+                    let tail_len = ((audio.sample_rate as f32 * crossfade_ms / 1000.0) as usize)
+                        .min(audio.samples.len())
+                        .min(audio.samples.len() / 2);
+                    // Retain tail for next crossfade
+                    prev_tail = audio.samples[audio.samples.len() - tail_len..].to_vec();
+                    // Trim tail from output to avoid overlap duplication
+                    audio.samples.truncate(audio.samples.len() - tail_len);
+                }
+                if audio.samples.is_empty() {
+                    continue;
+                }
+                let encoded = tts::encode_tts_result(&audio);
+                if tx.send(Some(encoded)).is_err() {
+                    break;
+                }
+            }
+            Err(e) => {
+                tracing::error!("Streaming chunk error: {}", e);
+                break;
+            }
+        }
+    }
+    // Flush retained tail as the final piece
+    if !prev_tail.is_empty() {
+        let audio = AudioBuffer::new(prev_tail, last_sample_rate);
+        let encoded = tts::encode_tts_result(&audio);
+        let _ = tx.send(Some(encoded));
     }
 }
 
@@ -196,6 +253,7 @@ impl MultiMethodPluginRunner for Qwen3TtsRunnerPlugin {
             METHOD_PRESET_VOICE => {
                 let req = tts::parse_preset_voice_args(&arg, chunk_frames)?;
                 let canceled = self.canceled.clone();
+                let crossfade_ms = req.crossfade_ms;
 
                 let handle = std::thread::spawn(move || {
                     match model.synthesize_streaming(
@@ -205,23 +263,7 @@ impl MultiMethodPluginRunner for Qwen3TtsRunnerPlugin {
                         req.options,
                     ) {
                         Ok(session) => {
-                            for chunk_result in session {
-                                if canceled.load(Ordering::SeqCst) {
-                                    break;
-                                }
-                                match chunk_result {
-                                    Ok(audio) => {
-                                        let encoded = tts::encode_tts_result(&audio);
-                                        if tx.send(Some(encoded)).is_err() {
-                                            break;
-                                        }
-                                    }
-                                    Err(e) => {
-                                        tracing::error!("Streaming chunk error: {}", e);
-                                        break;
-                                    }
-                                }
-                            }
+                            stream_with_crossfade(session, &tx, &canceled, crossfade_ms);
                         }
                         Err(e) => {
                             tracing::error!("Failed to start streaming session: {}", e);
@@ -234,7 +276,7 @@ impl MultiMethodPluginRunner for Qwen3TtsRunnerPlugin {
                 self.stream_thread = Some(handle);
             }
 
-            // voice_clone and voice_design run a single non-chunked synthesis call,
+            // voice_clone runs a single non-chunked synthesis call,
             // so per-chunk cancellation via `canceled` flag is not applicable.
             // Cancellation works through cancel() dropping the receiver (rx.take()),
             // which causes tx.send() to fail and the thread to exit.
@@ -257,13 +299,22 @@ impl MultiMethodPluginRunner for Qwen3TtsRunnerPlugin {
 
             METHOD_VOICE_DESIGN => {
                 let req = tts::parse_voice_design_args(&arg, chunk_frames)?;
+                let canceled = self.canceled.clone();
+                let crossfade_ms = req.crossfade_ms;
 
                 let handle = std::thread::spawn(move || {
-                    match tts::run_voice_design(&model, &req) {
-                        Ok(encoded) => {
-                            let _ = tx.send(Some(encoded));
+                    match model.synthesize_voice_design_streaming(
+                        &req.text,
+                        &req.instruct,
+                        req.language,
+                        req.options,
+                    ) {
+                        Ok(session) => {
+                            stream_with_crossfade(session, &tx, &canceled, crossfade_ms);
                         }
-                        Err(e) => tracing::error!("Voice design error: {}", e),
+                        Err(e) => {
+                            tracing::error!("Failed to start streaming session: {}", e);
+                        }
                     }
                     let _ = tx.send(None);
                 });
