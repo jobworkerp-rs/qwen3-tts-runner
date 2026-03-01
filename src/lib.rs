@@ -2,7 +2,7 @@ pub mod proto_types;
 pub mod tts;
 pub mod wav_util;
 
-use anyhow::{anyhow, Result};
+use anyhow::{Result, anyhow};
 use jobworkerp_client::{
     jobworkerp::data::{MethodJsonSchema, MethodSchema, StreamingOutputType},
     plugins::MultiMethodPluginRunner,
@@ -10,9 +10,9 @@ use jobworkerp_client::{
 use std::{
     collections::HashMap,
     sync::{
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
         mpsc::Receiver,
-        Arc, Mutex,
     },
     thread::JoinHandle,
 };
@@ -183,10 +183,7 @@ impl MultiMethodPluginRunner for Qwen3TtsRunnerPlugin {
             self.chunk_frames = cf as usize;
         }
 
-        tracing::info!(
-            "Qwen3TtsRunner loaded model from: {}",
-            settings.model_path
-        );
+        tracing::info!("Qwen3TtsRunner loaded model from: {}", settings.model_path);
         Ok(())
     }
 
@@ -272,7 +269,10 @@ impl MultiMethodPluginRunner for Qwen3TtsRunnerPlugin {
                     let _ = tx.send(None);
                 });
 
-                *self.stream_receiver.lock().unwrap_or_else(|e| e.into_inner()) = Some(rx);
+                *self
+                    .stream_receiver
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(rx);
                 self.stream_thread = Some(handle);
             }
 
@@ -293,7 +293,10 @@ impl MultiMethodPluginRunner for Qwen3TtsRunnerPlugin {
                     let _ = tx.send(None);
                 });
 
-                *self.stream_receiver.lock().unwrap_or_else(|e| e.into_inner()) = Some(rx);
+                *self
+                    .stream_receiver
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(rx);
                 self.stream_thread = Some(handle);
             }
 
@@ -319,7 +322,10 @@ impl MultiMethodPluginRunner for Qwen3TtsRunnerPlugin {
                     let _ = tx.send(None);
                 });
 
-                *self.stream_receiver.lock().unwrap_or_else(|e| e.into_inner()) = Some(rx);
+                *self
+                    .stream_receiver
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(rx);
                 self.stream_thread = Some(handle);
             }
 
@@ -339,7 +345,10 @@ impl MultiMethodPluginRunner for Qwen3TtsRunnerPlugin {
 
     fn receive_stream(&mut self) -> Result<Option<Vec<u8>>> {
         let rx = {
-            let mut guard = self.stream_receiver.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = self
+                .stream_receiver
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             match guard.take() {
                 Some(rx) => rx,
                 None => return Ok(None),
@@ -348,7 +357,10 @@ impl MultiMethodPluginRunner for Qwen3TtsRunnerPlugin {
         // Mutex is released here — no deadlock risk during blocking recv
         match rx.recv() {
             Ok(Some(data)) => {
-                *self.stream_receiver.lock().unwrap_or_else(|e| e.into_inner()) = Some(rx);
+                *self
+                    .stream_receiver
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(rx);
                 Ok(Some(data))
             }
             Ok(None) | Err(_) => {
@@ -389,6 +401,7 @@ impl MultiMethodPluginRunner for Qwen3TtsRunnerPlugin {
                 result_proto: result_proto.clone(),
                 description: Some("Preset speaker voice synthesis".to_string()),
                 output_type: StreamingOutputType::Both as i32,
+                ..Default::default()
             },
         );
 
@@ -399,6 +412,7 @@ impl MultiMethodPluginRunner for Qwen3TtsRunnerPlugin {
                 result_proto: result_proto.clone(),
                 description: Some("Voice cloning from reference audio".to_string()),
                 output_type: StreamingOutputType::Both as i32,
+                ..Default::default()
             },
         );
 
@@ -409,6 +423,7 @@ impl MultiMethodPluginRunner for Qwen3TtsRunnerPlugin {
                 result_proto,
                 description: Some("Voice design from text description".to_string()),
                 output_type: StreamingOutputType::Both as i32,
+                ..Default::default()
             },
         );
 
@@ -425,6 +440,7 @@ impl MultiMethodPluginRunner for Qwen3TtsRunnerPlugin {
                 args_schema: serde_json::to_string(&schemars::schema_for!(PresetVoiceArgs))
                     .unwrap_or_default(),
                 result_schema: result_schema.clone(),
+                ..Default::default()
             },
         );
 
@@ -434,6 +450,7 @@ impl MultiMethodPluginRunner for Qwen3TtsRunnerPlugin {
                 args_schema: serde_json::to_string(&schemars::schema_for!(VoiceCloneArgs))
                     .unwrap_or_default(),
                 result_schema: result_schema.clone(),
+                ..Default::default()
             },
         );
 
@@ -443,6 +460,7 @@ impl MultiMethodPluginRunner for Qwen3TtsRunnerPlugin {
                 args_schema: serde_json::to_string(&schemars::schema_for!(VoiceDesignArgs))
                     .unwrap_or_default(),
                 result_schema,
+                ..Default::default()
             },
         );
 
@@ -457,7 +475,6 @@ impl MultiMethodPluginRunner for Qwen3TtsRunnerPlugin {
         })
     }
 }
-
 
 #[cfg(test)]
 mod tests {
