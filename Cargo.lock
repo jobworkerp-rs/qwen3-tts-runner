@@ -3068,6 +3068,8 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "command-utils",
+ "dotenvy",
  "hound",
  "jobworkerp-client",
  "prost",
@@ -3076,6 +3078,7 @@ dependencies = [
  "schemars",
  "serde",
  "serde_json",
+ "tokio",
  "tracing",
  "tracing-subscriber",
 ]
