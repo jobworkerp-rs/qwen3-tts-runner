@@ -10,4 +10,6 @@ message VoiceCloneArgs {
   optional uint32 top_k = 6;
   optional float top_p = 7;
   optional uint64 seed = 8;
+  optional float repetition_penalty = 9;
+  optional uint32 max_consecutive_repeats = 10;
 }
