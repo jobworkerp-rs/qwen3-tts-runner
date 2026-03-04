@@ -223,7 +223,13 @@ impl MultiMethodPluginRunner for Qwen3TtsRunnerPlugin {
                 .and_then(|req| tts::run_voice_clone(model, &req)),
             METHOD_VOICE_DESIGN => tts::parse_voice_design_args(&arg, chunk_frames)
                 .and_then(|req| tts::run_voice_design(model, &req)),
-            _ => unreachable!(),
+            _ => Err(anyhow!(
+                "Unknown method: '{}'. Available methods: {}, {}, {}",
+                method,
+                METHOD_PRESET_VOICE,
+                METHOD_VOICE_CLONE,
+                METHOD_VOICE_DESIGN,
+            )),
         };
         (result, metadata)
     }
