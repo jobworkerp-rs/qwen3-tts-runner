@@ -22,6 +22,8 @@ mod tests {
             top_p: Some(0.95),
             seed: Some(42),
             crossfade_ms: Some(20.0),
+            repetition_penalty: Some(1.2),
+            max_consecutive_repeats: None,
         };
         let encoded = args.encode_to_vec();
         let decoded = PresetVoiceArgs::decode(encoded.as_slice()).unwrap();
@@ -45,6 +47,8 @@ mod tests {
             top_k: None,
             top_p: None,
             seed: None,
+            repetition_penalty: None,
+            max_consecutive_repeats: None,
         };
         let encoded = args.encode_to_vec();
         let decoded = VoiceCloneArgs::decode(encoded.as_slice()).unwrap();
@@ -65,6 +69,8 @@ mod tests {
             top_p: None,
             seed: Some(123),
             crossfade_ms: None,
+            repetition_penalty: None,
+            max_consecutive_repeats: None,
         };
         let encoded = args.encode_to_vec();
         let decoded = VoiceDesignArgs::decode(encoded.as_slice()).unwrap();

@@ -40,8 +40,16 @@ struct Args {
     #[arg(long, default_value_t = 0.9)]
     top_p: f32,
 
-    #[arg(long, default_value_t = 42)]
-    seed: u64,
+    #[arg(long)]
+    seed: Option<u64>,
+
+    /// Repetition penalty to prevent degenerate looping (default: 1.2, range: 1.0-3.0)
+    #[arg(long)]
+    repetition_penalty: Option<f32>,
+
+    /// Stop when same token repeats N times consecutively (0=disabled, default: 8)
+    #[arg(long)]
+    max_consecutive_repeats: Option<u32>,
 
     /// Voice design instruction (exclusive with --ref-audio)
     #[arg(long)]
@@ -116,7 +124,9 @@ fn encode_method_args(args: &Args) -> Result<(&'static str, Vec<u8>)> {
             temperature: Some(args.temperature),
             top_k: Some(args.top_k),
             top_p: Some(args.top_p),
-            seed: Some(args.seed),
+            seed: args.seed,
+            repetition_penalty: args.repetition_penalty,
+            max_consecutive_repeats: args.max_consecutive_repeats,
         };
         Ok((METHOD_VOICE_CLONE, proto.encode_to_vec()))
     } else if let Some(ref instruct) = args.instruct {
@@ -127,8 +137,10 @@ fn encode_method_args(args: &Args) -> Result<(&'static str, Vec<u8>)> {
             temperature: Some(args.temperature),
             top_k: Some(args.top_k),
             top_p: Some(args.top_p),
-            seed: Some(args.seed),
+            seed: args.seed,
             crossfade_ms: args.crossfade_ms,
+            repetition_penalty: args.repetition_penalty,
+            max_consecutive_repeats: args.max_consecutive_repeats,
         };
         Ok((METHOD_VOICE_DESIGN, proto.encode_to_vec()))
     } else {
@@ -139,8 +151,10 @@ fn encode_method_args(args: &Args) -> Result<(&'static str, Vec<u8>)> {
             temperature: Some(args.temperature),
             top_k: Some(args.top_k),
             top_p: Some(args.top_p),
-            seed: Some(args.seed),
+            seed: args.seed,
             crossfade_ms: args.crossfade_ms,
+            repetition_penalty: args.repetition_penalty,
+            max_consecutive_repeats: args.max_consecutive_repeats,
         };
         Ok((METHOD_PRESET_VOICE, proto.encode_to_vec()))
     }
@@ -200,7 +214,11 @@ fn run_local_streaming(
         let (chunk_samples, sr) = tts_result_to_wav(&data)?;
         sample_rate = sr;
         chunk_count += 1;
-        tracing::info!("Received chunk {}: {} samples", chunk_count, chunk_samples.len());
+        tracing::info!(
+            "Received chunk {}: {} samples",
+            chunk_count,
+            chunk_samples.len()
+        );
         all_samples.extend_from_slice(&chunk_samples);
     }
 
@@ -296,8 +314,8 @@ async fn ensure_worker(
         && let (Some(wid), Some(wdata)) = (existing.id.as_ref(), existing.data.as_ref())
     {
         // Reuse if runner and channel match (runner_settings empty = use server defaults)
-        let config_matches =
-            wdata.channel == channel && wdata.runner_id == Some(runner_id)
+        let config_matches = wdata.channel == channel
+            && wdata.runner_id == Some(runner_id)
             && wdata.runner_settings == runner_settings;
         if config_matches {
             eprintln!(
@@ -368,8 +386,8 @@ async fn run_server_non_streaming(
     timeout_ms: u64,
 ) -> Result<Vec<u8>> {
     use jobworkerp_client::command::to_request;
-    use jobworkerp_client::jobworkerp::service::job_request::Worker;
     use jobworkerp_client::jobworkerp::service::JobRequest;
+    use jobworkerp_client::jobworkerp::service::job_request::Worker;
 
     let metadata: HashMap<String, String> = HashMap::new();
 
@@ -392,9 +410,7 @@ async fn run_server_non_streaming(
     let result = create_resp
         .result
         .ok_or_else(|| anyhow!("enqueue returned no result"))?;
-    let result_data = result
-        .data
-        .ok_or_else(|| anyhow!("result has no data"))?;
+    let result_data = result.data.ok_or_else(|| anyhow!("result has no data"))?;
     let output = result_data
         .output
         .ok_or_else(|| anyhow!("result has no output"))?;
@@ -402,7 +418,11 @@ async fn run_server_non_streaming(
     // Check for server-side errors (status != SUCCESS=0)
     if result_data.status != 0 {
         let error_msg = String::from_utf8_lossy(&output.items);
-        bail!("Server returned error (status={}): {}", result_data.status, error_msg);
+        bail!(
+            "Server returned error (status={}): {}",
+            result_data.status,
+            error_msg
+        );
     }
 
     // ResultOutput.items is a single Vec<u8> containing the serialized TtsResult
@@ -421,10 +441,10 @@ async fn run_server_streaming(
     timeout_ms: u64,
 ) -> Result<Vec<u8>> {
     use jobworkerp_client::command::to_request;
-    use jobworkerp_client::jobworkerp::data::result_output_item::Item;
     use jobworkerp_client::jobworkerp::data::JobId;
-    use jobworkerp_client::jobworkerp::service::job_request::Worker;
+    use jobworkerp_client::jobworkerp::data::result_output_item::Item;
     use jobworkerp_client::jobworkerp::service::JobRequest;
+    use jobworkerp_client::jobworkerp::service::job_request::Worker;
 
     let metadata: HashMap<String, String> = HashMap::new();
 
@@ -476,7 +496,10 @@ async fn run_server_streaming(
                 let (samples, sr) = tts_result_to_wav(data)?;
                 sample_rate = sr;
                 all_samples = samples;
-                tracing::info!("Received final collected result: {} samples", all_samples.len());
+                tracing::info!(
+                    "Received final collected result: {} samples",
+                    all_samples.len()
+                );
                 break;
             }
             Some(Item::End(_)) => {
@@ -514,15 +537,22 @@ async fn run_server_mode(args: &Args) -> Result<()> {
     eprintln!("Text: \"{}\"", args.text);
 
     // Connect to server
-    let client =
-        JobworkerpClient::new(server_addr, Some(Duration::from_secs(args.timeout_sec + 60)))
-            .await?;
+    let client = JobworkerpClient::new(
+        server_addr,
+        Some(Duration::from_secs(args.timeout_sec + 60)),
+    )
+    .await?;
     eprintln!("Connected to server.");
 
     // Ensure worker exists (with model settings)
     let settings_bytes = encode_settings(args);
-    let worker_id =
-        ensure_worker(&client, &args.runner_name, args.channel.clone(), settings_bytes).await?;
+    let worker_id = ensure_worker(
+        &client,
+        &args.runner_name,
+        args.channel.clone(),
+        settings_bytes,
+    )
+    .await?;
 
     let (method, arg_bytes) = encode_method_args(args)?;
     eprintln!(
@@ -555,10 +585,8 @@ fn main() -> Result<()> {
     dotenvy::dotenv().ok();
 
     tokio::runtime::Runtime::new().unwrap().block_on(async {
-        let log_filename = command_utils::util::tracing::create_filename_with_ip_postfix(
-            "tts_cli",
-            "log",
-        );
+        let log_filename =
+            command_utils::util::tracing::create_filename_with_ip_postfix("tts_cli", "log");
         let conf = command_utils::util::tracing::load_tracing_config_from_env().unwrap_or_default();
         command_utils::util::tracing::tracing_init(LoggingConfig {
             file_name: Some(log_filename),
