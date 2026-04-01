@@ -43,6 +43,8 @@
 | `top_p` | float | 任意 | Nucleus sampling（デフォルト: 0.9） |
 | `seed` | uint64 | 任意 | 再現性のためのシード |
 | `crossfade_ms` | float | 任意 | ストリーミング時チャンク境界のクロスフェード長（ms、デフォルト: 20.0、0で無効化） |
+| `repetition_penalty` | float | 任意 | 繰り返しペナルティ（デフォルト: 1.2、範囲: 1.0-3.0） |
+| `max_consecutive_repeats` | uint32 | 任意 | 同一トークンの連続繰り返し上限（0=無効、デフォルト: 8） |
 
 > **型変換注記**: Proto定義の `temperature` (float/f32)、`top_k` (uint32) は、qwen3-tts-rs の `SynthesisOptions` では `temperature: f64`、`top_k: usize` であるため、実装時にキャスト（`as f64`、`as usize`）が必要。`top_p` も同様に `f64` へキャストする。
 
@@ -75,6 +77,8 @@
 | `top_k` | uint32 | 任意 | Top-kサンプリング（デフォルト: 50） |
 | `top_p` | float | 任意 | Nucleus sampling（デフォルト: 0.9） |
 | `seed` | uint64 | 任意 | 再現性のためのシード |
+| `repetition_penalty` | float | 任意 | 繰り返しペナルティ（デフォルト: 1.2、範囲: 1.0-3.0） |
+| `max_consecutive_repeats` | uint32 | 任意 | 同一トークンの連続繰り返し上限（0=無効、デフォルト: 8） |
 
 **参照音声の要件:**
 - フォーマット: WAV形式（16-bit/24-bit/32-bit PCM、または32-bit float対応）
@@ -97,6 +101,8 @@
 | `top_p` | float | 任意 | Nucleus sampling（デフォルト: 0.9） |
 | `seed` | uint64 | 任意 | 再現性のためのシード |
 | `crossfade_ms` | float | 任意 | ストリーミング時チャンク境界のクロスフェード長（ms、デフォルト: 20.0、0で無効化） |
+| `repetition_penalty` | float | 任意 | 繰り返しペナルティ（デフォルト: 1.2、範囲: 1.0-3.0） |
+| `max_consecutive_repeats` | uint32 | 任意 | 同一トークンの連続繰り返し上限（0=無効、デフォルト: 8） |
 
 **instruct記述例:**
 - `"A cheerful young female voice with high pitch"`
@@ -174,6 +180,8 @@ message PresetVoiceArgs {
   optional float top_p = 6;
   optional uint64 seed = 7;
   optional float crossfade_ms = 8;
+  optional float repetition_penalty = 9;
+  optional uint32 max_consecutive_repeats = 10;
 }
 ```
 
@@ -192,6 +200,8 @@ message VoiceCloneArgs {
   optional uint32 top_k = 6;
   optional float top_p = 7;
   optional uint64 seed = 8;
+  optional float repetition_penalty = 9;
+  optional uint32 max_consecutive_repeats = 10;
 }
 ```
 
@@ -210,6 +220,8 @@ message VoiceDesignArgs {
   optional float top_p = 6;
   optional uint64 seed = 7;
   optional float crossfade_ms = 8;
+  optional float repetition_penalty = 9;
+  optional uint32 max_consecutive_repeats = 10;
 }
 ```
 

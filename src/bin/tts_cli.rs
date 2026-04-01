@@ -16,8 +16,8 @@ struct Args {
     #[arg(short, long, default_value = "Hello")]
     text: String,
 
-    #[arg(short, long, default_value = "test_data/model")]
-    model_dir: String,
+    #[arg(short, long)]
+    model_dir: Option<String>,
 
     #[arg(long, default_value = "auto")]
     device: String,
@@ -40,6 +40,7 @@ struct Args {
     #[arg(long, default_value_t = 0.9)]
     top_p: f32,
 
+    /// Random seed for reproducibility (omit for random)
     #[arg(long)]
     seed: Option<u64>,
 
@@ -86,6 +87,10 @@ struct Args {
     #[arg(long)]
     channel: Option<String>,
 
+    /// Worker name on the server (for reuse across invocations)
+    #[arg(long, default_value = "Qwen3TtsServerTest")]
+    worker_name: String,
+
     /// Timeout in seconds for server mode
     #[arg(long, default_value_t = 120)]
     timeout_sec: u64,
@@ -98,12 +103,15 @@ fn validate_args(args: &Args) -> Result<()> {
     if args.ref_text.is_some() && args.ref_audio.is_none() {
         bail!("--ref-text requires --ref-audio");
     }
+    if args.server.is_none() && args.model_dir.is_none() {
+        bail!("--model-dir is required in local mode");
+    }
     Ok(())
 }
 
 fn encode_settings(args: &Args) -> Vec<u8> {
     let settings = Qwen3TtsRunnerSettings {
-        model_path: args.model_dir.clone(),
+        model_path: args.model_dir.clone().unwrap_or_default(),
         device: Some(args.device.clone()),
         chunk_frames: Some(args.chunk_frames),
     };
@@ -160,8 +168,8 @@ fn encode_method_args(args: &Args) -> Result<(&'static str, Vec<u8>)> {
     }
 }
 
-/// Decode TtsResult bytes into WAV bytes.
-fn tts_result_to_wav(data: &[u8]) -> Result<(Vec<f32>, u32)> {
+/// Decode TtsResult protobuf bytes into raw f32 samples and sample rate.
+fn decode_tts_result(data: &[u8]) -> Result<(Vec<f32>, u32)> {
     let tts_result = TtsResult::decode(data)?;
     anyhow::ensure!(
         tts_result.sample_format == proto_types::SAMPLE_FORMAT_F32LE,
@@ -192,7 +200,7 @@ fn run_local_non_streaming(
 
     let (result, _) = plugin.run(arg_bytes, HashMap::new(), Some(method));
     let encoded = result?;
-    let (samples, sample_rate) = tts_result_to_wav(&encoded)?;
+    let (samples, sample_rate) = decode_tts_result(&encoded)?;
     let audio = AudioBuffer::new(samples, sample_rate);
     audio_buffer_to_wav_bytes(&audio)
 }
@@ -211,7 +219,7 @@ fn run_local_streaming(
     let mut chunk_count = 0u32;
 
     while let Some(data) = plugin.receive_stream()? {
-        let (chunk_samples, sr) = tts_result_to_wav(&data)?;
+        let (chunk_samples, sr) = decode_tts_result(&data)?;
         sample_rate = sr;
         chunk_count += 1;
         tracing::info!(
@@ -237,7 +245,8 @@ fn run_local_mode(args: &Args) -> Result<()> {
 
     let mut plugin = qwen3_tts_runner::Qwen3TtsRunnerPlugin::new();
 
-    tracing::info!("Loading model from: {}", args.model_dir);
+    let model_dir = args.model_dir.as_deref().expect("model_dir validated");
+    tracing::info!("Loading model from: {}", model_dir);
     plugin.load(encode_settings(args))?;
 
     let (method, arg_bytes) = encode_method_args(args)?;
@@ -263,11 +272,10 @@ fn run_local_mode(args: &Args) -> Result<()> {
 // Server mode
 // ---------------------------------------------------------------------------
 
-const SERVER_TEST_WORKER_NAME: &str = "Qwen3TtsServerTest";
-
 async fn ensure_worker(
     client: &jobworkerp_client::client::JobworkerpClient,
     runner_name: &str,
+    worker_name: &str,
     channel: Option<String>,
     runner_settings: Vec<u8>,
 ) -> Result<jobworkerp_client::jobworkerp::data::WorkerId> {
@@ -304,7 +312,7 @@ async fn ensure_worker(
         .find_by_name(to_request(
             &metadata,
             WorkerNameRequest {
-                name: SERVER_TEST_WORKER_NAME.to_string(),
+                name: worker_name.to_string(),
             },
         )?)
         .await
@@ -320,13 +328,13 @@ async fn ensure_worker(
         if config_matches {
             eprintln!(
                 "Reusing existing worker '{}' (id={})",
-                SERVER_TEST_WORKER_NAME, wid.value
+                worker_name, wid.value
             );
             return Ok(*wid);
         }
         eprintln!(
             "Config changed, deleting worker '{}' (id={})",
-            SERVER_TEST_WORKER_NAME, wid.value
+            worker_name, wid.value
         );
         client
             .worker_client()
@@ -338,10 +346,10 @@ async fn ensure_worker(
 
     // Create worker (empty runner_settings = use server-side defaults)
     let worker_data = WorkerData {
-        name: SERVER_TEST_WORKER_NAME.to_string(),
+        name: worker_name.to_string(),
         description: "Auto-created worker for TTS CLI server test".to_string(),
         runner_id: Some(runner_id),
-        runner_settings: runner_settings,
+        runner_settings,
         retry_policy: Some(RetryPolicy {
             r#type: 0,
             interval: 1000,
@@ -371,10 +379,7 @@ async fn ensure_worker(
         .id
         .ok_or_else(|| anyhow!("create worker returned no id"))?;
 
-    eprintln!(
-        "Created worker '{}': id={}",
-        SERVER_TEST_WORKER_NAME, worker_id.value
-    );
+    eprintln!("Created worker '{}': id={}", worker_name, worker_id.value);
     Ok(worker_id)
 }
 
@@ -427,7 +432,7 @@ async fn run_server_non_streaming(
 
     // ResultOutput.items is a single Vec<u8> containing the serialized TtsResult
     anyhow::ensure!(!output.items.is_empty(), "No audio data in server response");
-    let (all_samples, sample_rate) = tts_result_to_wav(&output.items)?;
+    let (all_samples, sample_rate) = decode_tts_result(&output.items)?;
 
     let audio = AudioBuffer::new(all_samples, sample_rate);
     audio_buffer_to_wav_bytes(&audio)
@@ -479,34 +484,40 @@ async fn run_server_streaming(
     let mut sample_rate = 24000u32;
     let mut chunk_count = 0u32;
 
-    while let Ok(Some(item)) = streaming.message().await {
-        match &item.item {
-            Some(Item::Data(data)) => {
-                let (samples, sr) = tts_result_to_wav(data)?;
-                sample_rate = sr;
-                chunk_count += 1;
-                tracing::info!(
-                    "Server stream chunk {}: {} samples",
-                    chunk_count,
-                    samples.len()
-                );
-                all_samples.extend_from_slice(&samples);
-            }
-            Some(Item::FinalCollected(data)) => {
-                let (samples, sr) = tts_result_to_wav(data)?;
-                sample_rate = sr;
-                all_samples = samples;
-                tracing::info!(
-                    "Received final collected result: {} samples",
-                    all_samples.len()
-                );
-                break;
-            }
-            Some(Item::End(_)) => {
-                eprintln!("[STREAM END]");
-                break;
-            }
-            None => {}
+    loop {
+        match streaming.message().await {
+            Ok(Some(item)) => match &item.item {
+                Some(Item::Data(data)) => {
+                    let (samples, sr) = decode_tts_result(data)?;
+                    sample_rate = sr;
+                    chunk_count += 1;
+                    tracing::info!(
+                        "Server stream chunk {}: {} samples",
+                        chunk_count,
+                        samples.len()
+                    );
+                    all_samples.extend_from_slice(&samples);
+                }
+                // FinalCollected contains the complete result assembled by the server;
+                // it supersedes any previously received chunks.
+                Some(Item::FinalCollected(data)) => {
+                    let (samples, sr) = decode_tts_result(data)?;
+                    sample_rate = sr;
+                    all_samples = samples;
+                    tracing::info!(
+                        "Received final collected result: {} samples",
+                        all_samples.len()
+                    );
+                    break;
+                }
+                Some(Item::End(_)) => {
+                    eprintln!("[STREAM END]");
+                    break;
+                }
+                None => {}
+            },
+            Ok(None) => break,
+            Err(e) => bail!("Stream error: {}", e),
         }
     }
 
@@ -549,6 +560,7 @@ async fn run_server_mode(args: &Args) -> Result<()> {
     let worker_id = ensure_worker(
         &client,
         &args.runner_name,
+        &args.worker_name,
         args.channel.clone(),
         settings_bytes,
     )
@@ -584,7 +596,9 @@ async fn run_server_mode(args: &Args) -> Result<()> {
 fn main() -> Result<()> {
     dotenvy::dotenv().ok();
 
-    tokio::runtime::Runtime::new().unwrap().block_on(async {
+    let rt = tokio::runtime::Runtime::new()?;
+
+    rt.block_on(async {
         let log_filename =
             command_utils::util::tracing::create_filename_with_ip_postfix("tts_cli", "log");
         let conf = command_utils::util::tracing::load_tracing_config_from_env().unwrap_or_default();
@@ -599,7 +613,7 @@ fn main() -> Result<()> {
     validate_args(&args)?;
 
     if args.server.is_some() {
-        tokio::runtime::Runtime::new()?.block_on(run_server_mode(&args))
+        rt.block_on(run_server_mode(&args))
     } else {
         run_local_mode(&args)
     }
