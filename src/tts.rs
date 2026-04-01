@@ -1,4 +1,4 @@
-use anyhow::{anyhow, Result};
+use anyhow::{Result, anyhow};
 use prost::Message;
 use qwen3_tts::{AudioBuffer, Language, Qwen3TTS, Speaker, SynthesisOptions};
 
@@ -63,6 +63,8 @@ pub fn parse_preset_voice_args(arg: &[u8], chunk_frames: usize) -> Result<Preset
         args.top_k,
         args.top_p,
         args.seed,
+        args.repetition_penalty,
+        args.max_consecutive_repeats,
         chunk_frames,
     );
 
@@ -104,6 +106,8 @@ pub fn parse_voice_clone_args(arg: &[u8], chunk_frames: usize) -> Result<VoiceCl
         args.top_k,
         args.top_p,
         args.seed,
+        args.repetition_penalty,
+        args.max_consecutive_repeats,
         chunk_frames,
     );
 
@@ -140,6 +144,8 @@ pub fn parse_voice_design_args(arg: &[u8], chunk_frames: usize) -> Result<VoiceD
         args.top_k,
         args.top_p,
         args.seed,
+        args.repetition_penalty,
+        args.max_consecutive_repeats,
         chunk_frames,
     );
 
@@ -161,13 +167,15 @@ pub fn parse_voice_design_args(arg: &[u8], chunk_frames: usize) -> Result<VoiceD
 
 pub fn run_preset_voice(model: &Qwen3TTS, req: &PresetVoiceRequest) -> Result<Vec<u8>> {
     if !model.supports_preset_speakers() {
-        anyhow::bail!(
-            "Loaded model does not support preset speakers. Use a CustomVoice model."
-        );
+        anyhow::bail!("Loaded model does not support preset speakers. Use a CustomVoice model.");
     }
 
-    let audio =
-        model.synthesize_with_voice(&req.text, req.speaker, req.language, Some(req.options.clone()))?;
+    let audio = model.synthesize_with_voice(
+        &req.text,
+        req.speaker,
+        req.language,
+        Some(req.options.clone()),
+    )?;
     Ok(encode_tts_result(&audio))
 }
 
@@ -179,8 +187,12 @@ pub fn run_voice_clone(model: &Qwen3TTS, req: &VoiceCloneRequest) -> Result<Vec<
     let ref_audio = wav_bytes_to_audio_buffer(&req.ref_audio_bytes)?;
     let prompt = model.create_voice_clone_prompt(&ref_audio, req.ref_text.as_deref())?;
 
-    let audio =
-        model.synthesize_voice_clone(&req.text, &prompt, req.language, Some(req.options.clone()))?;
+    let audio = model.synthesize_voice_clone(
+        &req.text,
+        &prompt,
+        req.language,
+        Some(req.options.clone()),
+    )?;
     Ok(encode_tts_result(&audio))
 }
 
@@ -204,11 +216,7 @@ pub fn run_voice_design(model: &Qwen3TTS, req: &VoiceDesignRequest) -> Result<Ve
 /// Stores raw f32 little-endian samples directly to avoid WAV conversion overhead.
 pub fn encode_tts_result(audio: &AudioBuffer) -> Vec<u8> {
     let duration_ms = (audio.samples.len() as f64 / audio.sample_rate as f64 * 1000.0) as u64;
-    let audio_data: Vec<u8> = audio
-        .samples
-        .iter()
-        .flat_map(|s| s.to_le_bytes())
-        .collect();
+    let audio_data: Vec<u8> = audio.samples.iter().flat_map(|s| s.to_le_bytes()).collect();
     let result = TtsResult {
         audio_data,
         sample_rate: audio.sample_rate,
@@ -235,6 +243,8 @@ pub fn decode_audio_samples(audio_data: &[u8]) -> Result<Vec<f32>> {
 // --- Crossfade ---
 
 pub const DEFAULT_CROSSFADE_MS: f32 = 20.0;
+/// Higher than qwen3-tts-rs default (1.05) to prevent degenerate looping
+pub const DEFAULT_REPETITION_PENALTY: f32 = 1.2;
 
 /// Apply cosine crossfade between the tail of the previous chunk and the head of the current chunk.
 /// Modifies `current_samples` in-place. Returns the number of samples crossfaded.
@@ -277,12 +287,15 @@ fn is_cjk(c: char) -> bool {
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_synthesis_options(
     text: &str,
     temperature: Option<f32>,
     top_k: Option<u32>,
     top_p: Option<f32>,
     seed: Option<u64>,
+    repetition_penalty: Option<f32>,
+    max_consecutive_repeats: Option<u32>,
     chunk_frames: usize,
 ) -> SynthesisOptions {
     let mut opts = SynthesisOptions::default();
@@ -294,6 +307,12 @@ fn build_synthesis_options(
     }
     if let Some(p) = top_p {
         opts.top_p = p as f64;
+    }
+    opts.repetition_penalty = repetition_penalty
+        .unwrap_or(DEFAULT_REPETITION_PENALTY)
+        .clamp(1.0, 3.0) as f64;
+    if let Some(mcr) = max_consecutive_repeats {
+        opts.max_consecutive_repeats = mcr as usize;
     }
     opts.seed = seed;
     opts.chunk_frames = chunk_frames;
@@ -312,11 +331,12 @@ mod tests {
 
     #[test]
     fn test_build_synthesis_options_defaults() {
-        let opts = build_synthesis_options("hello", None, None, None, None, 10);
+        let opts = build_synthesis_options("hello", None, None, None, None, None, None, 10);
         let default_opts = SynthesisOptions::default();
         assert_eq!(opts.temperature, default_opts.temperature);
         assert_eq!(opts.top_k, default_opts.top_k);
         assert_eq!(opts.top_p, default_opts.top_p);
+        assert!((opts.repetition_penalty - DEFAULT_REPETITION_PENALTY as f64).abs() < 1e-6);
         assert_eq!(opts.seed, None);
         assert_eq!(opts.chunk_frames, 10);
         assert_eq!(opts.max_new_tokens, Some(5 * 12 + 64));
@@ -324,10 +344,20 @@ mod tests {
 
     #[test]
     fn test_build_synthesis_options_custom() {
-        let opts = build_synthesis_options("test text", Some(0.7), Some(30), Some(0.85), Some(42), 20);
+        let opts = build_synthesis_options(
+            "test text",
+            Some(0.7),
+            Some(30),
+            Some(0.85),
+            Some(42),
+            Some(1.5),
+            None,
+            20,
+        );
         assert!((opts.temperature - 0.7).abs() < 1e-6);
         assert_eq!(opts.top_k, 30);
         assert!((opts.top_p - 0.85).abs() < 1e-4);
+        assert!((opts.repetition_penalty - 1.5).abs() < 1e-6);
         assert_eq!(opts.seed, Some(42));
         assert_eq!(opts.chunk_frames, 20);
         assert_eq!(opts.max_new_tokens, Some(9 * 12 + 64));
@@ -336,14 +366,14 @@ mod tests {
     #[test]
     fn test_build_synthesis_options_cjk() {
         // "こんにちは" = 5 CJK chars (Hiragana)
-        let opts = build_synthesis_options("こんにちは", None, None, None, None, 10);
+        let opts = build_synthesis_options("こんにちは", None, None, None, None, None, None, 10);
         assert_eq!(opts.max_new_tokens, Some(5 * 24 + 64));
     }
 
     #[test]
     fn test_build_synthesis_options_mixed() {
         // "Hello世界" = 5 non-CJK + 2 CJK
-        let opts = build_synthesis_options("Hello世界", None, None, None, None, 10);
+        let opts = build_synthesis_options("Hello世界", None, None, None, None, None, None, 10);
         assert_eq!(opts.max_new_tokens, Some(5 * 12 + 2 * 24 + 64));
     }
 
@@ -366,7 +396,10 @@ mod tests {
         let decoded = TtsResult::decode(encoded.as_slice()).unwrap();
         assert_eq!(decoded.sample_rate, 24000);
         assert_eq!(decoded.duration_ms, 1000);
-        assert_eq!(decoded.sample_format, crate::proto_types::SAMPLE_FORMAT_F32LE);
+        assert_eq!(
+            decoded.sample_format,
+            crate::proto_types::SAMPLE_FORMAT_F32LE
+        );
         // raw f32le: 24000 samples * 4 bytes = 96000 bytes
         assert_eq!(decoded.audio_data.len(), 24000 * 4);
 
@@ -389,11 +422,18 @@ mod tests {
             top_p: None,
             seed: None,
             crossfade_ms: None,
+            repetition_penalty: None,
+            max_consecutive_repeats: None,
         };
         let encoded = args.encode_to_vec();
         let result = parse_preset_voice_args(&encoded, 10);
         assert!(result.is_err());
-        assert!(result.unwrap_err().to_string().contains("Text must not be empty"));
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("Text must not be empty")
+        );
     }
 
     #[test]
@@ -407,11 +447,18 @@ mod tests {
             top_k: None,
             top_p: None,
             seed: None,
+            repetition_penalty: None,
+            max_consecutive_repeats: None,
         };
         let encoded = args.encode_to_vec();
         let result = parse_voice_clone_args(&encoded, 10);
         assert!(result.is_err());
-        assert!(result.unwrap_err().to_string().contains("Text must not be empty"));
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("Text must not be empty")
+        );
     }
 
     #[test]
@@ -425,14 +472,18 @@ mod tests {
             top_k: None,
             top_p: None,
             seed: None,
+            repetition_penalty: None,
+            max_consecutive_repeats: None,
         };
         let encoded = args.encode_to_vec();
         let result = parse_voice_clone_args(&encoded, 10);
         assert!(result.is_err());
-        assert!(result
-            .unwrap_err()
-            .to_string()
-            .contains("Reference audio must not be empty"));
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("Reference audio must not be empty")
+        );
     }
 
     #[test]
@@ -446,11 +497,18 @@ mod tests {
             top_p: None,
             seed: None,
             crossfade_ms: None,
+            repetition_penalty: None,
+            max_consecutive_repeats: None,
         };
         let encoded = args.encode_to_vec();
         let result = parse_voice_design_args(&encoded, 10);
         assert!(result.is_err());
-        assert!(result.unwrap_err().to_string().contains("Text must not be empty"));
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("Text must not be empty")
+        );
     }
 
     #[test]
@@ -531,14 +589,18 @@ mod tests {
             top_p: None,
             seed: None,
             crossfade_ms: None,
+            repetition_penalty: None,
+            max_consecutive_repeats: None,
         };
         let encoded = args.encode_to_vec();
         let result = parse_voice_design_args(&encoded, 10);
         assert!(result.is_err());
-        assert!(result
-            .unwrap_err()
-            .to_string()
-            .contains("Instruct text must not be empty"));
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("Instruct text must not be empty")
+        );
     }
 
     #[test]
@@ -602,6 +664,8 @@ mod tests {
             top_p: None,
             seed: None,
             crossfade_ms: Some(999.0),
+            repetition_penalty: None,
+            max_consecutive_repeats: None,
         };
         let encoded = args.encode_to_vec();
         let req = parse_preset_voice_args(&encoded, 10).unwrap();
