@@ -1,6 +1,6 @@
 # qwen3-tts-runner
 
-A [JobWorkerP](https://github.com/sutr-app/jobworkerp-rs) plugin that provides Text-to-Speech synthesis using the [Qwen3-TTS](https://github.com/TrevorS/qwen3-tts-rs) model. It implements the `MultiMethodPluginRunner` interface and supports three synthesis methods with both streaming and non-streaming output.
+A [JobWorkerP](https://github.com/sutr-app/jobworkerp-rs) plugin that provides Text-to-Speech synthesis using the [qwen3-tts-rs](https://github.com/TrevorS/qwen3-tts-rs) model. It implements the `MultiMethodPluginRunner` interface and supports three synthesis methods with both streaming and non-streaming output.
 
 ## Features
 

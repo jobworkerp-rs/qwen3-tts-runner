@@ -1,6 +1,6 @@
 # qwen3-tts-runner
 
-[JobWorkerP](https://github.com/sutr-app/jobworkerp-rs) 向けの Text-to-Speech プラグインです。[Qwen3-TTS](https://github.com/TrevorS/qwen3-tts-rs) モデルを使用し、`MultiMethodPluginRunner` インターフェースを実装しています。3つの音声合成メソッドを提供し、ストリーミング・非ストリーミングの両方に対応しています。
+[JobWorkerP](https://github.com/sutr-app/jobworkerp-rs) 向けの Text-to-Speech プラグインです。[qwen3-tts-rs](https://github.com/TrevorS/qwen3-tts-rs) モデルを使用し、`MultiMethodPluginRunner` インターフェースを実装しています。3つの音声合成メソッドを提供し、ストリーミング・非ストリーミングの両方に対応しています。
 
 ## 機能
 
