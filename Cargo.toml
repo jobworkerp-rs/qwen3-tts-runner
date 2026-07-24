@@ -17,14 +17,20 @@ cpu = ["qwen3-tts/cpu"]
 cuda = ["qwen3-tts/cuda"]
 flash-attn = ["cuda", "qwen3-tts/flash-attn"]
 metal = ["qwen3-tts/metal"]
-cli = ["dep:clap", "dep:tracing-subscriber", "dep:command-utils", "dep:dotenvy", "dep:tokio"]
+# `tokio` is required by the plugin runtime always, so it is no longer feature-gated.
+cli = ["dep:clap", "dep:tracing-subscriber", "dep:command-utils", "dep:dotenvy"]
 
 [dependencies]
+# Still needed for `MethodSchema` / `MethodJsonSchema` / `StreamingOutputType` types
+# which we protobuf-encode into the V2 `Vec<u8>` schema map.
 jobworkerp-client = { git = "https://github.com/sutr-app/jobworkerp-client-rs.git", branch = "main" }
+# V2 plugin ABI: `PluginV2` trait, `CancelToken`, `HighLevelSink`, `register_plugin_v2!`.
+jobworkerp-plugin-abi = { git = "https://gitea.sutr.app/jobworkerp-rs/jobworkerp-rs.git", branch = "main", package = "jobworkerp-plugin-abi" }
 command-utils = { git = "https://github.com/sutr-app/command-utils.git", branch = "main", optional = true }
 qwen3-tts = { path = "qwen3-tts-rs" }
 prost = "0.14"
 anyhow = "1.0"
+async-trait = "0.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 schemars = "1.0.2"
@@ -33,7 +39,18 @@ hound = "3.5"
 clap = { version = "4", features = ["derive", "env"], optional = true }
 tracing-subscriber = { version = "0.3", optional = true }
 dotenvy = { version = "0.15", optional = true }
-tokio = { version = "1", features = ["rt-multi-thread", "macros"], optional = true }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+
+[dev-dependencies]
+# `test-util` enables `tokio::test`; multi-thread runtime is needed by the
+# plugin's own multi-thread runtime during async unit tests.
+tokio = { version = "1", features = [
+    "rt-multi-thread",
+    "macros",
+    "sync",
+    "time",
+    "test-util",
+] }
 
 [build-dependencies]
 prost-build = "0.14"

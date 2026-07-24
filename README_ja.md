@@ -34,6 +34,14 @@ cargo build --release --features metal --no-default-features
 
 ビルドにより共有ライブラリ（`libqwen3_tts_runner.so` / `.dylib`）が生成され、JobWorkerP が FFI 経由でランタイムにロードします。
 
+> **CUDA 13.2 以降を使う場合**: candle 0.9 が依存する `cudarc 0.19.x` は CUDA 13.1 までしか認識せず、より新しいツールキットでは `Unsupported cuda toolkit version` で panic します。CUDA 13.x は ABI 後方互換なので、ビルド時に環境変数で 13.1 として認識させてください。
+>
+> ```bash
+> CUDARC_CUDA_VERSION=13010 cargo build --release --features flash-attn --no-default-features
+> ```
+>
+> CI（`.github/workflows/`）はインストール済み CUDA バージョンを検出し、上限を超える場合は自動でこの値を設定します。
+
 ## JobWorkerP プラグインとしての使い方
 
 ### プラグイン設定（Protobuf: `Qwen3TtsRunnerSettings`）

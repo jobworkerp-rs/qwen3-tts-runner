@@ -191,81 +191,101 @@ fn decode_tts_result(data: &[u8]) -> Result<(Vec<f32>, u32)> {
 // Local mode
 // ---------------------------------------------------------------------------
 
-fn run_local_non_streaming(
+async fn run_local_non_streaming(
     plugin: &mut qwen3_tts_runner::Qwen3TtsRunnerPlugin,
     method: &str,
     arg_bytes: Vec<u8>,
 ) -> Result<Vec<u8>> {
-    use jobworkerp_client::plugins::MultiMethodPluginRunner;
+    use jobworkerp_plugin_abi::v2::PluginV2;
 
-    let (result, _) = plugin.run(arg_bytes, HashMap::new(), Some(method));
-    let encoded = result?;
+    let (result, _) = plugin
+        .run(arg_bytes, HashMap::new(), Some(method.to_string()))
+        .await;
+    let encoded = result.map_err(|e| anyhow!(e))?;
     let (samples, sample_rate) = decode_tts_result(&encoded)?;
     let audio = AudioBuffer::new(samples, sample_rate);
     audio_buffer_to_wav_bytes(&audio)
 }
 
-fn run_local_streaming(
+async fn run_local_streaming(
     plugin: &mut qwen3_tts_runner::Qwen3TtsRunnerPlugin,
     method: &str,
     arg_bytes: Vec<u8>,
 ) -> Result<Vec<u8>> {
-    use jobworkerp_client::plugins::MultiMethodPluginRunner;
+    use jobworkerp_plugin_abi::sink::OutputSink;
+    use jobworkerp_plugin_abi::v2::{HighLevelSink, PluginV2};
 
-    plugin.begin_stream(arg_bytes, HashMap::new(), Some(method))?;
+    // V2 push-based streaming: the plugin sends chunks into the sink we own.
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(8);
+    let sink = HighLevelSink::from_ffi(OutputSink::from_sender(tx));
 
-    let mut all_samples: Vec<f32> = Vec::new();
-    let mut sample_rate = 24000u32;
-    let mut chunk_count = 0u32;
-
-    while let Some(data) = plugin.receive_stream()? {
-        let (chunk_samples, sr) = decode_tts_result(&data)?;
-        sample_rate = sr;
-        chunk_count += 1;
+    let collector = tokio::spawn(async move {
+        let mut all_samples: Vec<f32> = Vec::new();
+        let mut sample_rate = 24000u32;
+        let mut chunk_count = 0u32;
+        while let Some(data) = rx.recv().await {
+            let (chunk_samples, sr) = decode_tts_result(&data)?;
+            sample_rate = sr;
+            chunk_count += 1;
+            tracing::info!(
+                "Received chunk {}: {} samples",
+                chunk_count,
+                chunk_samples.len()
+            );
+            all_samples.extend_from_slice(&chunk_samples);
+        }
         tracing::info!(
-            "Received chunk {}: {} samples",
+            "Streaming complete: {} chunks, {} total samples",
             chunk_count,
-            chunk_samples.len()
+            all_samples.len()
         );
-        all_samples.extend_from_slice(&chunk_samples);
-    }
+        Ok::<_, anyhow::Error>((all_samples, sample_rate))
+    });
 
-    tracing::info!(
-        "Streaming complete: {} chunks, {} total samples",
-        chunk_count,
-        all_samples.len()
-    );
+    plugin
+        .run_stream(arg_bytes, HashMap::new(), Some(method.to_string()), sink)
+        .await
+        .map_err(|e| anyhow!(e))?;
 
+    let (all_samples, sample_rate) = collector.await??;
     let combined = AudioBuffer::new(all_samples, sample_rate);
     audio_buffer_to_wav_bytes(&combined)
 }
 
 fn run_local_mode(args: &Args) -> Result<()> {
-    use jobworkerp_client::plugins::MultiMethodPluginRunner;
+    use jobworkerp_plugin_abi::v2::PluginV2;
 
     let mut plugin = qwen3_tts_runner::Qwen3TtsRunnerPlugin::new();
 
     let model_dir = args.model_dir.as_deref().expect("model_dir validated");
     tracing::info!("Loading model from: {}", model_dir);
-    plugin.load(encode_settings(args))?;
 
-    let (method, arg_bytes) = encode_method_args(args)?;
-    tracing::info!("Method: {}, text: \"{}\"", method, args.text);
+    // Use the plugin's own runtime so the plugin owns the lifecycle and we
+    // never drop a tokio Runtime from inside another runtime context.
+    let handle = plugin.rt_handle().clone();
+    handle.block_on(async {
+        plugin
+            .load(encode_settings(args))
+            .await
+            .map_err(|e| anyhow!(e))?;
 
-    let wav_bytes = if args.stream {
-        run_local_streaming(&mut plugin, method, arg_bytes)?
-    } else {
-        run_local_non_streaming(&mut plugin, method, arg_bytes)?
-    };
+        let (method, arg_bytes) = encode_method_args(args)?;
+        tracing::info!("Method: {}, text: \"{}\"", method, args.text);
 
-    std::fs::write(&args.output, &wav_bytes)?;
-    tracing::info!(
-        "Output written to: {} ({} bytes)",
-        args.output,
-        wav_bytes.len()
-    );
+        let wav_bytes = if args.stream {
+            run_local_streaming(&mut plugin, method, arg_bytes).await?
+        } else {
+            run_local_non_streaming(&mut plugin, method, arg_bytes).await?
+        };
 
-    Ok(())
+        std::fs::write(&args.output, &wav_bytes)?;
+        tracing::info!(
+            "Output written to: {} ({} bytes)",
+            args.output,
+            wav_bytes.len()
+        );
+        Ok::<_, anyhow::Error>(())
+    })
 }
 
 // ---------------------------------------------------------------------------

@@ -23,7 +23,7 @@ jobs:
         if: vars.BUILD_CONTAINER != ''
         run: |
           apt-get update
-          apt-get install -y curl git-lfs
+          apt-get install -y curl git-lfs jq
           curl -fsSL https://deb.nodesource.com/setup_lts.x | bash -
           apt-get install -y nodejs
 
@@ -35,12 +35,35 @@ jobs:
           echo "CUDA_COMPUTE_CAP=${{ vars.CUDA_COMPUTE_CAP }}" >> $GITHUB_ENV
           ln -sf /usr/lib/x86_64-linux-gnu/libcudnn.so.9 /usr/lib/x86_64-linux-gnu/libcudnn.so
 
+          # cudarc 0.19.x (pinned via candle 0.9) only knows CUDA up to 13.1 and
+          # panics on newer toolkits ("Unsupported cuda toolkit version"). CUDA
+          # 13.x is ABI back-compatible, so pin cudarc to the highest version it
+          # supports when the installed toolkit is newer. An explicit repo var
+          # (CUDARC_CUDA_VERSION) always wins.
+          CUDARC_MAX_SUPPORTED="13010"
+          if [ -n "${{ vars.CUDARC_CUDA_VERSION }}" ]; then
+            echo "CUDARC_CUDA_VERSION=${{ vars.CUDARC_CUDA_VERSION }}" >> $GITHUB_ENV
+          elif command -v nvcc >/dev/null 2>&1; then
+            CUDA_VER=$(nvcc --version | grep -o 'release [0-9]*\.[0-9]*' | grep -o '[0-9]*\.[0-9]*')
+            CUDA_MAJOR=${CUDA_VER%%.*}
+            CUDA_MINOR=${CUDA_VER##*.}
+            # Match cudarc's own encoding: format!("{major}0{minor}0").
+            CUDA_NUM="${CUDA_MAJOR}0${CUDA_MINOR}0"
+            if [ "$CUDA_NUM" -gt "$CUDARC_MAX_SUPPORTED" ]; then
+              echo "Installed CUDA ${CUDA_VER} exceeds cudarc support; pinning CUDARC_CUDA_VERSION=${CUDARC_MAX_SUPPORTED}"
+              echo "CUDARC_CUDA_VERSION=${CUDARC_MAX_SUPPORTED}" >> $GITHUB_ENV
+            fi
+          fi
+
       - name: Checkout code
         uses: actions/checkout@v4
         with:
           submodules: recursive
           token: ${{ secrets.GITHUB_TOKEN }}
           fetch-depth: 0
+
+      - name: Set up Rust stable
+        uses: dtolnay/rust-toolchain@stable
 
       - name: Install protoc
         if: vars.BUILD_CONTAINER == ''
@@ -99,13 +122,16 @@ jobs:
           fi
 
           mkdir -p artifacts
-          for f in target/release/libqwen3_tts_runner.so; do
+          LIBS=$(cargo metadata --no-deps --format-version=1 \
+            | jq -r '.packages[].targets[] | select(.kind[] == "cdylib" or .kind[] == "dylib") | .name' \
+            | sed 's/-/_/g')
+          for name in $LIBS; do
+            f="target/release/lib${name}.so"
             if [ ! -f "$f" ]; then
-              echo "ERROR: $f not found"
+              echo "ERROR: expected $f not found"
               exit 1
             fi
-            base=$(basename "$f" .so)
-            dest="artifacts/${base}${SUFFIX}-${PLATFORM}.so.xz"
+            dest="artifacts/${name}${SUFFIX}-${PLATFORM}.so.xz"
             xz -c -9 "$f" > "$dest"
             echo "Compressed: $f -> $dest ($(stat -c%s "$dest" 2>/dev/null || stat -f%z "$dest") bytes)"
           done

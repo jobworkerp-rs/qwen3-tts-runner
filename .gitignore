@@ -1,2 +1,6 @@
 /target
 *.wav
+/logs/
+.env
+/test.sh
+

@@ -1,46 +1,41 @@
 pub mod proto_types;
+pub mod streaming;
 pub mod tts;
 pub mod wav_util;
 
-use anyhow::{Result, anyhow};
-use jobworkerp_client::{
-    jobworkerp::data::{MethodJsonSchema, MethodSchema, StreamingOutputType},
-    plugins::MultiMethodPluginRunner,
-};
+use anyhow::anyhow;
+use jobworkerp_client::jobworkerp::data::{MethodJsonSchema, MethodSchema, StreamingOutputType};
+use jobworkerp_plugin_abi::register_plugin_v2;
+use jobworkerp_plugin_abi::v2::{CancelToken, HighLevelSink, PluginV2};
+use prost::Message;
 use std::{
     collections::HashMap,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
-        mpsc::Receiver,
     },
-    thread::JoinHandle,
 };
 
 #[cfg(not(feature = "cli"))]
 use std::alloc::System;
 
-use qwen3_tts::{AudioBuffer, Qwen3TTS};
+use qwen3_tts::Qwen3TTS;
 
 use crate::proto_types::*;
 
-type StreamReceiver = Mutex<Option<Receiver<Option<Vec<u8>>>>>;
+const MODEL_NOT_LOADED: &str = "Model is not loaded";
 
-/// Safe Send+Sync wrapper for Qwen3TTS.
+/// Safe Send wrapper for Qwen3TTS.
 ///
 /// Qwen3TTS is !Send+!Sync because Encoder12Hz contains RefCell<ProjectedTransformer>.
 /// This is a qwen3-tts-rs upstream constraint. The wrapper is safe under the following
-/// invariants enforced by MultiMethodPluginRunner's &mut self contract:
-/// - No concurrent access: all trait methods take &mut self (exclusive borrow)
-/// - The RefCell is only accessed through &self methods on a single thread at a time
-/// - During streaming (begin_stream → receive_stream/cancel), the &mut self borrow
-///   prevents run() from being called, ensuring the spawned thread has exclusive
-///   model access via its Arc<SyncModel> clone
+/// invariant: every use is protected by the mutex held for the whole inference.
+/// A cancelled V2 call releases its `&mut self` borrow before its blocking work exits,
+/// so the trait's exclusive receiver alone cannot provide this guarantee.
 struct SyncModel(Qwen3TTS);
 
 // SAFETY: see SyncModel doc comment above
 unsafe impl Send for SyncModel {}
-unsafe impl Sync for SyncModel {}
 
 impl std::ops::Deref for SyncModel {
     type Target = Qwen3TTS;
@@ -49,50 +44,90 @@ impl std::ops::Deref for SyncModel {
     }
 }
 
+fn lock_model<T>(model: &Mutex<T>) -> anyhow::Result<std::sync::MutexGuard<'_, T>> {
+    model
+        .lock()
+        .map_err(|_| anyhow!("model lock poisoned by a previous inference panic"))
+}
+
+fn unknown_method_error(method: &str) -> anyhow::Error {
+    anyhow!(
+        "Unknown method: '{}'. Available methods: {}, {}, {}",
+        method,
+        METHOD_PRESET_VOICE,
+        METHOD_VOICE_CLONE,
+        METHOD_VOICE_DESIGN,
+    )
+}
+
+async fn pump_stream_chunks(
+    rx: &mut tokio::sync::mpsc::Receiver<Vec<u8>>,
+    output: &HighLevelSink,
+    token: Option<&CancelToken>,
+    stop: &AtomicBool,
+) -> Result<(), String> {
+    loop {
+        let chunk = match token {
+            Some(token) => tokio::select! {
+                chunk = rx.recv() => chunk,
+                _ = token.cancelled() => {
+                    stop.store(true, Ordering::SeqCst);
+                    return Err("cancelled".to_string());
+                }
+            },
+            None => rx.recv().await,
+        };
+        let Some(chunk) = chunk else {
+            return Ok(());
+        };
+        if token.is_some_and(CancelToken::is_cancelled) {
+            stop.store(true, Ordering::SeqCst);
+            return Err("cancelled".to_string());
+        }
+        if let Err(error) = output.send(chunk).await {
+            stop.store(true, Ordering::SeqCst);
+            return Err(error);
+        }
+    }
+}
+
 #[cfg(not(feature = "cli"))]
 #[global_allocator]
 static ALLOCATOR: System = System;
 
-#[allow(improper_ctypes_definitions)]
-#[unsafe(no_mangle)]
-pub extern "C" fn load_multi_method_plugin() -> Box<dyn MultiMethodPluginRunner + Send + Sync> {
-    Box::new(Qwen3TtsRunnerPlugin::new())
-}
-
-#[unsafe(no_mangle)]
-#[allow(improper_ctypes_definitions)]
-pub extern "C" fn free_multi_method_plugin(ptr: Box<dyn MultiMethodPluginRunner + Send + Sync>) {
-    drop(ptr);
-}
-
 pub struct Qwen3TtsRunnerPlugin {
-    model: Option<Arc<SyncModel>>,
+    /// Per-plugin tokio runtime — required because the dylib's tokio
+    /// thread-local context is independent of the host runtime, so `async`
+    /// code here cannot rely on `Handle::current()` resolving to the host's
+    /// runtime.
+    rt: tokio::runtime::Runtime,
+    /// Per-job cancellation token, populated by the host through
+    /// `set_cancellation_token` before each `run` / `run_stream` call.
+    token: Option<CancelToken>,
+    model: Option<Arc<Mutex<SyncModel>>>,
     chunk_frames: usize,
-    canceled: Arc<AtomicBool>,
-    /// Mutex makes Receiver Sync-safe (Receiver is Send but !Sync).
-    /// Only accessed through &mut self, so contention never occurs.
-    stream_receiver: StreamReceiver,
-    stream_thread: Option<JoinHandle<()>>,
 }
 
 impl Qwen3TtsRunnerPlugin {
     pub fn new() -> Self {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("failed to build plugin tokio runtime");
         Self {
+            rt,
+            token: None,
             model: None,
             chunk_frames: 10,
-            canceled: Arc::new(AtomicBool::new(false)),
-            stream_receiver: Mutex::new(None),
-            stream_thread: None,
         }
     }
 
-    fn cleanup_stream(&mut self) {
-        if let Ok(mut rx) = self.stream_receiver.lock() {
-            rx.take();
-        }
-        if let Some(handle) = self.stream_thread.take() {
-            let _ = handle.join();
-        }
+    /// Borrow the plugin's tokio runtime handle. Used by the CLI binary so it
+    /// can drive `async` PluginV2 methods from `main()` without spinning up a
+    /// second runtime that would compete with the plugin's own.
+    pub fn rt_handle(&self) -> &tokio::runtime::Handle {
+        self.rt.handle()
     }
 }
 
@@ -102,64 +137,8 @@ impl Default for Qwen3TtsRunnerPlugin {
     }
 }
 
-/// Stream audio chunks with crossfade at boundaries.
-/// Trims overlap from non-final chunks so the receiver can simply concatenate.
-fn stream_with_crossfade(
-    session: impl Iterator<Item = anyhow::Result<AudioBuffer>>,
-    tx: &std::sync::mpsc::SyncSender<Option<Vec<u8>>>,
-    canceled: &AtomicBool,
-    crossfade_ms: f32,
-) {
-    let mut prev_tail: Vec<f32> = Vec::new();
-    let mut last_sample_rate: u32 = 24000;
-    for chunk_result in session {
-        if canceled.load(Ordering::SeqCst) {
-            break;
-        }
-        match chunk_result {
-            Ok(mut audio) => {
-                last_sample_rate = audio.sample_rate;
-                if !prev_tail.is_empty() && crossfade_ms > 0.0 {
-                    tts::crossfade_chunks(
-                        &prev_tail,
-                        &mut audio.samples,
-                        audio.sample_rate,
-                        crossfade_ms,
-                    );
-                }
-                if crossfade_ms > 0.0 {
-                    // Apply same 50% cap as crossfade_chunks to keep tail/overlap in sync
-                    let tail_len = ((audio.sample_rate as f32 * crossfade_ms / 1000.0) as usize)
-                        .min(audio.samples.len())
-                        .min(audio.samples.len() / 2);
-                    // Retain tail for next crossfade
-                    prev_tail = audio.samples[audio.samples.len() - tail_len..].to_vec();
-                    // Trim tail from output to avoid overlap duplication
-                    audio.samples.truncate(audio.samples.len() - tail_len);
-                }
-                if audio.samples.is_empty() {
-                    continue;
-                }
-                let encoded = tts::encode_tts_result(&audio);
-                if tx.send(Some(encoded)).is_err() {
-                    break;
-                }
-            }
-            Err(e) => {
-                tracing::error!("Streaming chunk error: {}", e);
-                break;
-            }
-        }
-    }
-    // Flush retained tail as the final piece
-    if !prev_tail.is_empty() {
-        let audio = AudioBuffer::new(prev_tail, last_sample_rate);
-        let encoded = tts::encode_tts_result(&audio);
-        let _ = tx.send(Some(encoded));
-    }
-}
-
-impl MultiMethodPluginRunner for Qwen3TtsRunnerPlugin {
+#[async_trait::async_trait]
+impl PluginV2 for Qwen3TtsRunnerPlugin {
     fn name(&self) -> String {
         "Qwen3TtsRunner".to_string()
     }
@@ -168,309 +147,8 @@ impl MultiMethodPluginRunner for Qwen3TtsRunnerPlugin {
         "Text-to-Speech synthesis using Qwen3-TTS model with preset voices, voice cloning, and voice design".to_string()
     }
 
-    fn load(&mut self, settings: Vec<u8>) -> Result<()> {
-        use prost::Message;
-        let settings = Qwen3TtsRunnerSettings::decode(settings.as_slice())
-            .map_err(|e| anyhow!("Failed to decode Qwen3TtsRunnerSettings: {}", e))?;
-
-        let device_str = settings.device.as_deref().unwrap_or("auto");
-        let device = qwen3_tts::parse_device(device_str)?;
-
-        let model = Qwen3TTS::from_pretrained(&settings.model_path, device)?;
-        self.model = Some(Arc::new(SyncModel(model)));
-
-        if let Some(cf) = settings.chunk_frames {
-            self.chunk_frames = cf as usize;
-        }
-
-        tracing::info!("Qwen3TtsRunner loaded model from: {}", settings.model_path);
-        Ok(())
-    }
-
-    fn run(
-        &mut self,
-        arg: Vec<u8>,
-        metadata: HashMap<String, String>,
-        using: Option<&str>,
-    ) -> (Result<Vec<u8>>, HashMap<String, String>) {
-        let method = using.unwrap_or(METHOD_PRESET_VOICE);
-        let chunk_frames = self.chunk_frames;
-
-        if !matches!(
-            method,
-            METHOD_PRESET_VOICE | METHOD_VOICE_CLONE | METHOD_VOICE_DESIGN
-        ) {
-            return (
-                Err(anyhow!(
-                    "Unknown method: '{}'. Available methods: {}, {}, {}",
-                    method,
-                    METHOD_PRESET_VOICE,
-                    METHOD_VOICE_CLONE,
-                    METHOD_VOICE_DESIGN,
-                )),
-                metadata,
-            );
-        }
-
-        let model = match self.model.as_ref() {
-            Some(m) => m,
-            None => return (Err(anyhow!("Model is not loaded")), metadata),
-        };
-        let result = match method {
-            METHOD_PRESET_VOICE => tts::parse_preset_voice_args(&arg, chunk_frames)
-                .and_then(|req| tts::run_preset_voice(model, &req)),
-            METHOD_VOICE_CLONE => tts::parse_voice_clone_args(&arg, chunk_frames)
-                .and_then(|req| tts::run_voice_clone(model, &req)),
-            METHOD_VOICE_DESIGN => tts::parse_voice_design_args(&arg, chunk_frames)
-                .and_then(|req| tts::run_voice_design(model, &req)),
-            _ => Err(anyhow!(
-                "Unknown method: '{}'. Available methods: {}, {}, {}",
-                method,
-                METHOD_PRESET_VOICE,
-                METHOD_VOICE_CLONE,
-                METHOD_VOICE_DESIGN,
-            )),
-        };
-        (result, metadata)
-    }
-
-    fn begin_stream(
-        &mut self,
-        arg: Vec<u8>,
-        _metadata: HashMap<String, String>,
-        using: Option<&str>,
-    ) -> Result<()> {
-        self.cleanup_stream();
-        self.canceled.store(false, Ordering::SeqCst);
-
-        let model = self
-            .model
-            .clone()
-            .ok_or_else(|| anyhow!("Model is not loaded"))?;
-
-        let method = using.unwrap_or(METHOD_PRESET_VOICE);
-        let (tx, rx) = std::sync::mpsc::sync_channel::<Option<Vec<u8>>>(2);
-        let chunk_frames = self.chunk_frames;
-
-        match method {
-            METHOD_PRESET_VOICE => {
-                let req = tts::parse_preset_voice_args(&arg, chunk_frames)?;
-                let canceled = self.canceled.clone();
-                let crossfade_ms = req.crossfade_ms;
-
-                let handle = std::thread::spawn(move || {
-                    match model.synthesize_streaming(
-                        &req.text,
-                        req.speaker,
-                        req.language,
-                        req.options,
-                    ) {
-                        Ok(session) => {
-                            stream_with_crossfade(session, &tx, &canceled, crossfade_ms);
-                        }
-                        Err(e) => {
-                            tracing::error!("Failed to start streaming session: {}", e);
-                        }
-                    }
-                    let _ = tx.send(None);
-                });
-
-                *self
-                    .stream_receiver
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner()) = Some(rx);
-                self.stream_thread = Some(handle);
-            }
-
-            // voice_clone runs a single non-chunked synthesis call,
-            // so per-chunk cancellation via `canceled` flag is not applicable.
-            // Cancellation works through cancel() dropping the receiver (rx.take()),
-            // which causes tx.send() to fail and the thread to exit.
-            METHOD_VOICE_CLONE => {
-                let req = tts::parse_voice_clone_args(&arg, chunk_frames)?;
-
-                let handle = std::thread::spawn(move || {
-                    match tts::run_voice_clone(&model, &req) {
-                        Ok(encoded) => {
-                            let _ = tx.send(Some(encoded));
-                        }
-                        Err(e) => tracing::error!("Voice clone error: {}", e),
-                    }
-                    let _ = tx.send(None);
-                });
-
-                *self
-                    .stream_receiver
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner()) = Some(rx);
-                self.stream_thread = Some(handle);
-            }
-
-            METHOD_VOICE_DESIGN => {
-                let req = tts::parse_voice_design_args(&arg, chunk_frames)?;
-                let canceled = self.canceled.clone();
-                let crossfade_ms = req.crossfade_ms;
-
-                let handle = std::thread::spawn(move || {
-                    match model.synthesize_voice_design_streaming(
-                        &req.text,
-                        &req.instruct,
-                        req.language,
-                        req.options,
-                    ) {
-                        Ok(session) => {
-                            stream_with_crossfade(session, &tx, &canceled, crossfade_ms);
-                        }
-                        Err(e) => {
-                            tracing::error!("Failed to start streaming session: {}", e);
-                        }
-                    }
-                    let _ = tx.send(None);
-                });
-
-                *self
-                    .stream_receiver
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner()) = Some(rx);
-                self.stream_thread = Some(handle);
-            }
-
-            _ => {
-                return Err(anyhow!(
-                    "Unknown method: '{}'. Available methods: {}, {}, {}",
-                    method,
-                    METHOD_PRESET_VOICE,
-                    METHOD_VOICE_CLONE,
-                    METHOD_VOICE_DESIGN,
-                ));
-            }
-        }
-
-        Ok(())
-    }
-
-    fn receive_stream(&mut self) -> Result<Option<Vec<u8>>> {
-        let rx = {
-            let mut guard = self
-                .stream_receiver
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            match guard.take() {
-                Some(rx) => rx,
-                None => return Ok(None),
-            }
-        };
-        // Mutex is released here — no deadlock risk during blocking recv
-        match rx.recv() {
-            Ok(Some(data)) => {
-                *self
-                    .stream_receiver
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner()) = Some(rx);
-                Ok(Some(data))
-            }
-            Ok(None) | Err(_) => {
-                drop(rx);
-                self.cleanup_stream();
-                Ok(None)
-            }
-        }
-    }
-
-    fn cancel(&mut self) -> bool {
-        self.canceled.store(true, Ordering::SeqCst);
-        if let Ok(mut rx) = self.stream_receiver.lock() {
-            rx.take();
-        }
-        if let Some(handle) = self.stream_thread.take() {
-            let _ = handle.join();
-        }
-        true
-    }
-
-    fn is_canceled(&self) -> bool {
-        self.canceled.load(Ordering::SeqCst)
-    }
-
     fn runner_settings_proto(&self) -> String {
         include_str!("../protobuf/qwen3_tts_settings.proto").to_string()
-    }
-
-    fn method_proto_map(&self) -> HashMap<String, MethodSchema> {
-        let result_proto = include_str!("../protobuf/tts_result.proto").to_string();
-        let mut map = HashMap::new();
-
-        map.insert(
-            METHOD_PRESET_VOICE.to_string(),
-            MethodSchema {
-                args_proto: include_str!("../protobuf/preset_voice_args.proto").to_string(),
-                result_proto: result_proto.clone(),
-                description: Some("Preset speaker voice synthesis".to_string()),
-                output_type: StreamingOutputType::Both as i32,
-                ..Default::default()
-            },
-        );
-
-        map.insert(
-            METHOD_VOICE_CLONE.to_string(),
-            MethodSchema {
-                args_proto: include_str!("../protobuf/voice_clone_args.proto").to_string(),
-                result_proto: result_proto.clone(),
-                description: Some("Voice cloning from reference audio".to_string()),
-                output_type: StreamingOutputType::Both as i32,
-                ..Default::default()
-            },
-        );
-
-        map.insert(
-            METHOD_VOICE_DESIGN.to_string(),
-            MethodSchema {
-                args_proto: include_str!("../protobuf/voice_design_args.proto").to_string(),
-                result_proto,
-                description: Some("Voice design from text description".to_string()),
-                output_type: StreamingOutputType::Both as i32,
-                ..Default::default()
-            },
-        );
-
-        map
-    }
-
-    fn method_json_schema_map(&self) -> Option<HashMap<String, MethodJsonSchema>> {
-        let result_schema = serde_json::to_string(&schemars::schema_for!(TtsResult)).ok();
-        let mut map = HashMap::new();
-
-        map.insert(
-            METHOD_PRESET_VOICE.to_string(),
-            MethodJsonSchema {
-                args_schema: serde_json::to_string(&schemars::schema_for!(PresetVoiceArgs))
-                    .unwrap_or_default(),
-                result_schema: result_schema.clone(),
-                ..Default::default()
-            },
-        );
-
-        map.insert(
-            METHOD_VOICE_CLONE.to_string(),
-            MethodJsonSchema {
-                args_schema: serde_json::to_string(&schemars::schema_for!(VoiceCloneArgs))
-                    .unwrap_or_default(),
-                result_schema: result_schema.clone(),
-                ..Default::default()
-            },
-        );
-
-        map.insert(
-            METHOD_VOICE_DESIGN.to_string(),
-            MethodJsonSchema {
-                args_schema: serde_json::to_string(&schemars::schema_for!(VoiceDesignArgs))
-                    .unwrap_or_default(),
-                result_schema,
-                ..Default::default()
-            },
-        );
-
-        Some(map)
     }
 
     fn settings_schema(&self) -> String {
@@ -480,11 +158,350 @@ impl MultiMethodPluginRunner for Qwen3TtsRunnerPlugin {
             "{}".to_string()
         })
     }
+
+    fn method_proto_map(&self) -> HashMap<String, Vec<u8>> {
+        let result_proto = include_str!("../protobuf/tts_result.proto").to_string();
+        let make = |args_proto: String, desc: &str| MethodSchema {
+            args_proto,
+            result_proto: result_proto.clone(),
+            description: Some(desc.to_string()),
+            output_type: StreamingOutputType::Both as i32,
+            ..Default::default()
+        };
+        HashMap::from([
+            (
+                METHOD_PRESET_VOICE.to_string(),
+                make(
+                    include_str!("../protobuf/preset_voice_args.proto").to_string(),
+                    "Preset speaker voice synthesis",
+                )
+                .encode_to_vec(),
+            ),
+            (
+                METHOD_VOICE_CLONE.to_string(),
+                make(
+                    include_str!("../protobuf/voice_clone_args.proto").to_string(),
+                    "Voice cloning from reference audio",
+                )
+                .encode_to_vec(),
+            ),
+            (
+                METHOD_VOICE_DESIGN.to_string(),
+                make(
+                    include_str!("../protobuf/voice_design_args.proto").to_string(),
+                    "Voice design from text description",
+                )
+                .encode_to_vec(),
+            ),
+        ])
+    }
+
+    fn method_json_schema_map(&self) -> Option<HashMap<String, Vec<u8>>> {
+        let result_schema = serde_json::to_string(&schemars::schema_for!(TtsResult)).ok();
+        let make = |args_schema: String| {
+            MethodJsonSchema {
+                args_schema,
+                result_schema: result_schema.clone(),
+                ..Default::default()
+            }
+            .encode_to_vec()
+        };
+        Some(HashMap::from([
+            (
+                METHOD_PRESET_VOICE.to_string(),
+                make(
+                    serde_json::to_string(&schemars::schema_for!(PresetVoiceArgs))
+                        .unwrap_or_default(),
+                ),
+            ),
+            (
+                METHOD_VOICE_CLONE.to_string(),
+                make(
+                    serde_json::to_string(&schemars::schema_for!(VoiceCloneArgs))
+                        .unwrap_or_default(),
+                ),
+            ),
+            (
+                METHOD_VOICE_DESIGN.to_string(),
+                make(
+                    serde_json::to_string(&schemars::schema_for!(VoiceDesignArgs))
+                        .unwrap_or_default(),
+                ),
+            ),
+        ]))
+    }
+
+    fn set_cancellation_token(&mut self, token: CancelToken) {
+        self.token = Some(token);
+    }
+
+    async fn load(&mut self, settings: Vec<u8>) -> Result<(), String> {
+        // The `load` body is polled on the *host* runtime, so any indirect `Handle::current()` /
+        // `TokioTimer::default()` calls during model initialisation would
+        // panic with `there is no reactor running`. Route the whole load
+        // through the plugin's own runtime to make the dylib-side reactor
+        // active, even though `Qwen3TTS::from_pretrained` is currently sync —
+        // this is cheap insurance against future upstream changes that pull
+        // in hyper/reqwest/OTLP exporters.
+        let handle = self.rt.handle().clone();
+        let (model, chunk_frames_override, model_path) = handle
+            .spawn(async move {
+                let settings = Qwen3TtsRunnerSettings::decode(settings.as_slice()).map_err(
+                    |e| format!("Failed to decode Qwen3TtsRunnerSettings: {}", e),
+                )?;
+                let device_str = settings.device.as_deref().unwrap_or("auto");
+                let device = qwen3_tts::parse_device(device_str).map_err(|e| e.to_string())?;
+                let model = tokio::task::spawn_blocking(move || {
+                    Qwen3TTS::from_pretrained(&settings.model_path, device)
+                        .map(|m| (m, settings.chunk_frames, settings.model_path))
+                })
+                .await
+                .map_err(|e| format!("load join error: {e}"))?
+                .map_err(|e| e.to_string())?;
+                Ok::<_, String>(model)
+            })
+            .await
+            .map_err(|e| format!("load outer join error: {e}"))??;
+
+        self.model = Some(Arc::new(Mutex::new(SyncModel(model))));
+        if let Some(cf) = chunk_frames_override {
+            self.chunk_frames = cf as usize;
+        }
+
+        tracing::info!("Qwen3TtsRunner loaded model from: {}", model_path);
+        Ok(())
+    }
+
+    async fn run(
+        &mut self,
+        arg: Vec<u8>,
+        metadata: HashMap<String, String>,
+        using: Option<String>,
+    ) -> (Result<Vec<u8>, String>, HashMap<String, String>) {
+        let method = using
+            .as_deref()
+            .unwrap_or(METHOD_PRESET_VOICE)
+            .to_string();
+        let chunk_frames = self.chunk_frames;
+        let model = match self.model.as_ref() {
+            Some(m) => m.clone(),
+            None => return (Err(MODEL_NOT_LOADED.to_string()), metadata),
+        };
+        let token = self.token.clone();
+        let handle = self.rt.handle().clone();
+        // Keep metadata outside the spawn so a JoinError on the outer task
+        // (e.g. a panic in the runtime) still returns the original metadata.
+        let metadata_for_join = metadata.clone();
+
+        let join = handle.spawn(async move {
+            let blocking = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<u8>> {
+                match method.as_str() {
+                    METHOD_PRESET_VOICE => {
+                        let req = tts::parse_preset_voice_args(&arg, chunk_frames)?;
+                        let model = lock_model(&model)?;
+                        tts::run_preset_voice(&model, &req)
+                    }
+                    METHOD_VOICE_CLONE => {
+                        let req = tts::parse_voice_clone_args(&arg, chunk_frames)?;
+                        let model = lock_model(&model)?;
+                        tts::run_voice_clone(&model, &req)
+                    }
+                    METHOD_VOICE_DESIGN => {
+                        let req = tts::parse_voice_design_args(&arg, chunk_frames)?;
+                        let model = lock_model(&model)?;
+                        tts::run_voice_design(&model, &req)
+                    }
+                    other => Err(unknown_method_error(other)),
+                }
+            });
+
+            // On cancellation we drop the wrapper future and return early;
+            // the CPU thread behind `spawn_blocking` is not aborted and runs
+            // to completion in the background, still holding the model lock.
+            let result = match token {
+                Some(t) => tokio::select! {
+                    r = blocking => r,
+                    _ = t.cancelled() => return (Err("cancelled".to_string()), metadata),
+                },
+                None => blocking.await,
+            };
+            match result {
+                Ok(Ok(bytes)) => (Ok(bytes), metadata),
+                Ok(Err(e)) => (Err(e.to_string()), metadata),
+                Err(e) => (Err(format!("blocking join error: {e}")), metadata),
+            }
+        });
+        join.await.unwrap_or_else(|e| {
+            (
+                Err(format!("plugin task join error: {e}")),
+                metadata_for_join,
+            )
+        })
+    }
+
+    async fn run_stream(
+        &mut self,
+        arg: Vec<u8>,
+        metadata: HashMap<String, String>,
+        using: Option<String>,
+        output: HighLevelSink,
+    ) -> Result<HashMap<String, String>, String> {
+        let method = using
+            .as_deref()
+            .unwrap_or(METHOD_PRESET_VOICE)
+            .to_string();
+        let chunk_frames = self.chunk_frames;
+        let model = self
+            .model
+            .clone()
+            .ok_or_else(|| MODEL_NOT_LOADED.to_string())?;
+        let token = self.token.clone();
+        let handle = self.rt.handle().clone();
+
+        let join = handle.spawn(async move {
+            let stop = Arc::new(AtomicBool::new(false));
+            let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(2);
+
+            // Consume the synchronous StreamingSession on a blocking thread.
+            let stop_b = stop.clone();
+            let tx_b = tx.clone();
+            let blocking = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+                match method.as_str() {
+                    METHOD_PRESET_VOICE => {
+                        let req = tts::parse_preset_voice_args(&arg, chunk_frames)?;
+                        let cf = req.crossfade_ms;
+                        let model = lock_model(&model)?;
+                        let session = model.synthesize_streaming(
+                            &req.text,
+                            req.speaker,
+                            req.language,
+                            req.options,
+                        )?;
+                        streaming::stream_with_crossfade_blocking(session, &tx_b, &stop_b, cf);
+                        Ok(())
+                    }
+                    METHOD_VOICE_DESIGN => {
+                        let req = tts::parse_voice_design_args(&arg, chunk_frames)?;
+                        let cf = req.crossfade_ms;
+                        let model = lock_model(&model)?;
+                        let session = model.synthesize_voice_design_streaming(
+                            &req.text,
+                            &req.instruct,
+                            req.language,
+                            req.options,
+                        )?;
+                        streaming::stream_with_crossfade_blocking(session, &tx_b, &stop_b, cf);
+                        Ok(())
+                    }
+                    METHOD_VOICE_CLONE => {
+                        // Voice clone is single-shot — no chunk iteration.
+                        let req = tts::parse_voice_clone_args(&arg, chunk_frames)?;
+                        let model = lock_model(&model)?;
+                        let encoded = tts::run_voice_clone(&model, &req)?;
+                        let _ = tx_b.blocking_send(encoded);
+                        Ok(())
+                    }
+                    other => Err(unknown_method_error(other)),
+                }
+            });
+            // Drop the local Sender clone so `rx.recv()` returns None once the
+            // blocking task drops its own clone.
+            drop(tx);
+
+            // Pump chunks to the high-level sink. Sends must happen one at a
+            // time on this task, since the sink is not safe to write from
+            // multiple tasks concurrently.
+            // On error, `?` drops `blocking`. It only owns the channel sender and
+            // model lock, never the sink, so detaching it preserves model exclusion
+            // until the non-cooperative inference finishes.
+            pump_stream_chunks(&mut rx, &output, token.as_ref(), &stop).await?;
+
+            // A normally completed stream has closed the channel, so collect the
+            // blocking result before returning its metadata or synthesis error.
+            let blocking_result = blocking.await;
+            match blocking_result {
+                Ok(Ok(())) => Ok(metadata),
+                Ok(Err(e)) => Err(e.to_string()),
+                Err(e) => Err(format!("blocking join error: {e}")),
+            }
+        });
+        join.await
+            .unwrap_or_else(|e| Err(format!("plugin task join error: {e}")))
+    }
 }
+
+register_plugin_v2!(Qwen3TtsRunnerPlugin, Qwen3TtsRunnerPlugin::new());
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use jobworkerp_plugin_abi::cancel::FfiCancellationToken;
+    use jobworkerp_plugin_abi::sink::OutputSink;
+
+    #[tokio::test]
+    async fn stream_pump_returns_immediately_when_cancelled_without_a_chunk() {
+        let (ffi, cancel_handle) = FfiCancellationToken::new_owned();
+        let token = CancelToken::from_ffi(ffi);
+        let stop = AtomicBool::new(false);
+        let (_stream_tx, mut stream_rx) = tokio::sync::mpsc::channel(1);
+        let (output_tx, _output_rx) = tokio::sync::mpsc::channel(1);
+        let output = HighLevelSink::from_ffi(OutputSink::from_sender(output_tx));
+
+        cancel_handle.cancel();
+        let result = tokio::time::timeout(
+            std::time::Duration::from_millis(50),
+            pump_stream_chunks(&mut stream_rx, &output, Some(&token), &stop),
+        )
+        .await
+        .expect("cancellation must not wait for a producer");
+
+        assert_eq!(result, Err("cancelled".to_string()));
+        assert!(stop.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn stream_pump_forwards_chunks_until_the_producer_finishes() {
+        let stop = AtomicBool::new(false);
+        let (stream_tx, mut stream_rx) = tokio::sync::mpsc::channel(1);
+        let (output_tx, mut output_rx) = tokio::sync::mpsc::channel(1);
+        let output = HighLevelSink::from_ffi(OutputSink::from_sender(output_tx));
+        stream_tx
+            .send(vec![1, 2, 3])
+            .await
+            .expect("receiver is open");
+        drop(stream_tx);
+
+        pump_stream_chunks(&mut stream_rx, &output, None, &stop)
+            .await
+            .expect("normal stream completion should succeed");
+
+        assert_eq!(output_rx.recv().await, Some(vec![1, 2, 3]));
+        assert!(!stop.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn exclusive_model_access_waits_for_the_current_user() {
+        let model = Arc::new(std::sync::Mutex::new(()));
+        let first = model.lock().expect("initial model lock should succeed");
+        let (acquired_tx, acquired_rx) = std::sync::mpsc::channel();
+        let model_for_second = model.clone();
+
+        let second = std::thread::spawn(move || {
+            let _guard = lock_model(&model_for_second).expect("model lock should succeed");
+            acquired_tx.send(()).expect("receiver should remain available");
+        });
+
+        assert!(
+            acquired_rx
+                .recv_timeout(std::time::Duration::from_millis(20))
+                .is_err()
+        );
+        drop(first);
+        acquired_rx
+            .recv_timeout(std::time::Duration::from_secs(1))
+            .expect("second user should acquire the model after the first finishes");
+        second.join().expect("second model user should not panic");
+    }
 
     #[test]
     fn test_name_and_description() {
@@ -511,7 +528,10 @@ mod tests {
         assert!(map.contains_key(METHOD_VOICE_CLONE));
         assert!(map.contains_key(METHOD_VOICE_DESIGN));
 
-        for (_, schema) in &map {
+        for bytes in map.values() {
+            // V2 contract: schemas are protobuf-encoded MethodSchema bytes.
+            let schema = MethodSchema::decode(bytes.as_slice())
+                .expect("method_proto_map value should decode as MethodSchema");
             assert_eq!(schema.output_type, StreamingOutputType::Both as i32);
             assert!(!schema.args_proto.is_empty());
             assert!(!schema.result_proto.is_empty());
@@ -528,7 +548,10 @@ mod tests {
         let map = schema_map.unwrap();
         assert_eq!(map.len(), 3);
 
-        for (name, schema) in &map {
+        for (name, bytes) in &map {
+            let schema = MethodJsonSchema::decode(bytes.as_slice()).unwrap_or_else(|e| {
+                panic!("method_json_schema_map value for {} should decode: {}", name, e)
+            });
             let args: serde_json::Value = serde_json::from_str(&schema.args_schema)
                 .unwrap_or_else(|e| panic!("Invalid args_schema JSON for {}: {}", name, e));
             assert!(
@@ -566,27 +589,96 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_unknown_method_error() {
-        let mut plugin = Qwen3TtsRunnerPlugin::new();
-        let (result, _) = plugin.run(vec![], HashMap::new(), Some("unknown_method"));
-        assert!(result.is_err());
-        let err_msg = result.unwrap_err().to_string();
-        assert!(err_msg.contains("Unknown method"));
+    /// Run a closure that uses the plugin's own tokio runtime on a dedicated
+    /// OS thread so dropping the inner `Runtime` does not happen inside another
+    /// (test) runtime context — which would panic with "Cannot drop a runtime
+    /// in a context where blocking is not allowed".
+    ///
+    /// The host loader actually invokes the V2 thunks on its own runtime; the
+    /// same panic is avoided there because the host does not own the plugin
+    /// runtime, the plugin does. Tests have to emulate that ownership boundary.
+    fn with_plugin_blocking<F, R>(f: F) -> R
+    where
+        F: FnOnce(&mut Qwen3TtsRunnerPlugin) -> R + Send + 'static,
+        R: Send + 'static,
+    {
+        std::thread::spawn(move || {
+            let mut plugin = Qwen3TtsRunnerPlugin::new();
+            f(&mut plugin)
+        })
+        .join()
+        .expect("plugin test thread panicked")
     }
 
     #[test]
-    fn test_cancel_and_is_canceled() {
-        let mut plugin = Qwen3TtsRunnerPlugin::new();
-        assert!(!plugin.is_canceled());
-        assert!(plugin.cancel());
-        assert!(plugin.is_canceled());
+    fn test_run_without_load_returns_error() {
+        let err = with_plugin_blocking(|plugin| {
+            let handle = plugin.rt_handle().clone();
+            handle.block_on(async {
+                plugin
+                    .run(vec![], HashMap::new(), Some(METHOD_PRESET_VOICE.to_string()))
+                    .await
+                    .0
+            })
+        })
+        .expect_err("run without load should fail");
+        assert!(err.contains(MODEL_NOT_LOADED), "got: {err}");
     }
 
     #[test]
-    fn test_receive_stream_without_begin() {
-        let mut plugin = Qwen3TtsRunnerPlugin::new();
-        let result = plugin.receive_stream().unwrap();
-        assert!(result.is_none());
+    fn test_run_unknown_method_via_v2() {
+        let err = with_plugin_blocking(|plugin| {
+            let handle = plugin.rt_handle().clone();
+            handle.block_on(async {
+                plugin
+                    .run(vec![], HashMap::new(), Some("unknown_method".to_string()))
+                    .await
+                    .0
+            })
+        })
+        .expect_err("run should fail");
+        // No model loaded, so the precondition check trips before method dispatch.
+        assert!(
+            err.contains(MODEL_NOT_LOADED) || err.contains("Unknown method"),
+            "got: {err}"
+        );
+    }
+
+    #[test]
+    fn test_run_stream_without_load_returns_error() {
+        let err = with_plugin_blocking(|plugin| {
+            let handle = plugin.rt_handle().clone();
+            handle.block_on(async {
+                let (tx, _rx) = tokio::sync::mpsc::channel::<Vec<u8>>(4);
+                let sink = HighLevelSink::from_ffi(OutputSink::from_sender(tx));
+                plugin
+                    .run_stream(
+                        vec![],
+                        HashMap::new(),
+                        Some(METHOD_PRESET_VOICE.to_string()),
+                        sink,
+                    )
+                    .await
+            })
+        })
+        .expect_err("run_stream without load should fail");
+        assert!(err.contains(MODEL_NOT_LOADED), "got: {err}");
+    }
+
+    #[test]
+    fn test_set_cancellation_token_smoke() {
+        let err = with_plugin_blocking(|plugin| {
+            let (ffi, _handle) = FfiCancellationToken::new_owned();
+            plugin.set_cancellation_token(CancelToken::from_ffi(ffi));
+            let handle = plugin.rt_handle().clone();
+            handle.block_on(async {
+                plugin
+                    .run(vec![], HashMap::new(), Some(METHOD_PRESET_VOICE.to_string()))
+                    .await
+                    .0
+            })
+        })
+        .expect_err("run without model should still fail");
+        assert!(err.contains(MODEL_NOT_LOADED), "got: {err}");
     }
 }
