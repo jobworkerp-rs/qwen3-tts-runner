@@ -246,9 +246,8 @@ impl PluginV2 for Qwen3TtsRunnerPlugin {
         let handle = self.rt.handle().clone();
         let (model, chunk_frames_override, model_path) = handle
             .spawn(async move {
-                let settings = Qwen3TtsRunnerSettings::decode(settings.as_slice()).map_err(
-                    |e| format!("Failed to decode Qwen3TtsRunnerSettings: {}", e),
-                )?;
+                let settings = Qwen3TtsRunnerSettings::decode(settings.as_slice())
+                    .map_err(|e| format!("Failed to decode Qwen3TtsRunnerSettings: {}", e))?;
                 let device_str = settings.device.as_deref().unwrap_or("auto");
                 let device = qwen3_tts::parse_device(device_str).map_err(|e| e.to_string())?;
                 let model = tokio::task::spawn_blocking(move || {
@@ -278,10 +277,7 @@ impl PluginV2 for Qwen3TtsRunnerPlugin {
         metadata: HashMap<String, String>,
         using: Option<String>,
     ) -> (Result<Vec<u8>, String>, HashMap<String, String>) {
-        let method = using
-            .as_deref()
-            .unwrap_or(METHOD_PRESET_VOICE)
-            .to_string();
+        let method = using.as_deref().unwrap_or(METHOD_PRESET_VOICE).to_string();
         let chunk_frames = self.chunk_frames;
         let model = match self.model.as_ref() {
             Some(m) => m.clone(),
@@ -346,10 +342,7 @@ impl PluginV2 for Qwen3TtsRunnerPlugin {
         using: Option<String>,
         output: HighLevelSink,
     ) -> Result<HashMap<String, String>, String> {
-        let method = using
-            .as_deref()
-            .unwrap_or(METHOD_PRESET_VOICE)
-            .to_string();
+        let method = using.as_deref().unwrap_or(METHOD_PRESET_VOICE).to_string();
         let chunk_frames = self.chunk_frames;
         let model = self
             .model
@@ -488,7 +481,9 @@ mod tests {
 
         let second = std::thread::spawn(move || {
             let _guard = lock_model(&model_for_second).expect("model lock should succeed");
-            acquired_tx.send(()).expect("receiver should remain available");
+            acquired_tx
+                .send(())
+                .expect("receiver should remain available");
         });
 
         assert!(
@@ -550,7 +545,10 @@ mod tests {
 
         for (name, bytes) in &map {
             let schema = MethodJsonSchema::decode(bytes.as_slice()).unwrap_or_else(|e| {
-                panic!("method_json_schema_map value for {} should decode: {}", name, e)
+                panic!(
+                    "method_json_schema_map value for {} should decode: {}",
+                    name, e
+                )
             });
             let args: serde_json::Value = serde_json::from_str(&schema.args_schema)
                 .unwrap_or_else(|e| panic!("Invalid args_schema JSON for {}: {}", name, e));
@@ -616,7 +614,11 @@ mod tests {
             let handle = plugin.rt_handle().clone();
             handle.block_on(async {
                 plugin
-                    .run(vec![], HashMap::new(), Some(METHOD_PRESET_VOICE.to_string()))
+                    .run(
+                        vec![],
+                        HashMap::new(),
+                        Some(METHOD_PRESET_VOICE.to_string()),
+                    )
                     .await
                     .0
             })
@@ -673,7 +675,11 @@ mod tests {
             let handle = plugin.rt_handle().clone();
             handle.block_on(async {
                 plugin
-                    .run(vec![], HashMap::new(), Some(METHOD_PRESET_VOICE.to_string()))
+                    .run(
+                        vec![],
+                        HashMap::new(),
+                        Some(METHOD_PRESET_VOICE.to_string()),
+                    )
                     .await
                     .0
             })

@@ -40,7 +40,7 @@ The build produces a shared library (`libqwen3_tts_runner.so` / `.dylib`) that J
 > CUDARC_CUDA_VERSION=13010 cargo build --release --features flash-attn --no-default-features
 > ```
 >
-> CI (`.github/workflows/`) detects the installed CUDA version and sets this automatically when it exceeds the supported ceiling.
+> The release build sets this variable explicitly for its CUDA toolkit (`.github/workflows/release.yml`).
 
 ## Usage as a JobWorkerP Plugin
 
@@ -220,6 +220,24 @@ cargo test --release
 # Integration tests (requires model)
 QWEN3_TTS_MODEL_PATH=/path/to/model cargo test --release -- --ignored
 ```
+
+## Distribution
+
+- Prebuilt plugins are attached to the [GitHub Releases](https://github.com/jobworkerp-rs/qwen3-tts-runner/releases) with `SHA256SUMS` and build provenance attestations. Decompress with `xz -d` before placing them in the plugin directory.
+
+  | Asset | Requirements |
+  |---|---|
+  | `qwen3_tts_runner-x86_64_v3-linux.so.xz` | x86-64-v3 CPU (AVX2 / FMA / F16C / BMI2, Haswell or newer), glibc 2.39 and libstdc++ GLIBCXX 3.4.33 or newer (Ubuntu 24.04 / Debian 13 or newer) |
+  | `qwen3_tts_runner_cuda-x86_64_v3-linux-cuda13.0-cc89.so.xz` | The CPU build's requirements, plus an NVIDIA GPU with compute capability 8.9 or newer, driver R580 or newer, and the CUDA 13 runtime libraries (`libcudart.so.13`, `libcublas.so.13` with its `libcublasLt.so.13`, `libcurand.so.10`). The kernels ship as PTX and are JIT-compiled by the driver on first load. Flash Attention is not included; build from source with `--features flash-attn` for it |
+  | `qwen3_tts_runner_metal-aarch64-darwin.dylib.xz` | Apple Silicon, macOS 14 or newer. The library is only ad-hoc signed; if macOS refuses to load a browser download, fetch it with `curl` or remove the attribute with `xattr -d com.apple.quarantine` |
+- The CPU and CUDA builds share the plugin name, so deploy only one of them per host.
+- Each release also carries the manifest for the [jobworkerp plugin registry](https://github.com/jobworkerp-rs/jobworkerp-plugin-registry) (`jobworkerp-plugin.qwen3-tts.json`); the definition is `plugin-variants/qwen3-tts.json`.
+
+  | Registry id | Runner name | Variants |
+  |---|---|---|
+  | `qwen3-tts` | `Qwen3TtsRunner` | `cpu-v3`, `cuda13.0-cc89`, `metal` |
+
+  The registry has no field for the x86-64-v3 requirement yet, so jobworkerp-conductor does not check it: install `cpu-v3` or `cuda13.0-cc89` only on hosts with an x86-64-v3 CPU.
 
 ## License
 

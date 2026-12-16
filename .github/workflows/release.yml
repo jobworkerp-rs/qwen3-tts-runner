@@ -1,214 +1,294 @@
-name: Release Plugin
+name: Release
 
+# Maintained in a private source repository and published here by its release
+# sync together with the rest of .github/; changes made here are overwritten.
+# The release sync pushes a vMAJOR.MINOR.PATCH tag, which builds the plugin
+# for every supported platform and attaches the binaries, the manifest for
+# the jobworkerp plugin registry (jobworkerp-plugin.<id>.json, one per
+# plugin-variants/<id>.json), SHA256SUMS and build provenance attestations to
+# the GitHub Release for the tag.
+#
+# Self-hosted runners are shared with other public repositories, so only a
+# tag push (which needs write access) may start this workflow, the build jobs
+# get a read-only token, and every job is limited to GitHub so that the
+# source repository, which tracks this file, never runs it. These rules are
+# checked on every change before publishing.
 on:
   push:
-    branches: [main]
-  workflow_dispatch:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+# A re-pushed tag re-runs this; let a fresh run supersede an in-flight one
+# without cancelling (avoid a half-uploaded release).
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: false
+
+# `shell: bash` makes every step run as `bash -e -o pipefail`.
+defaults:
+  run:
+    shell: bash
 
 env:
   CARGO_TERM_COLOR: always
-  RUST_BACKTRACE: 1
-
-permissions:
-  contents: write
+  CARGO_INCREMENTAL: '0'
+  RUST_BACKTRACE: '1'
+  # Released plugins as package:library pairs, built by one cargo invocation.
+  PLUGINS: >-
+    qwen3-tts-runner:qwen3_tts_runner
 
 jobs:
-  build-and-publish:
-    name: Build and Publish
-    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
-    container: ${{ vars.BUILD_CONTAINER || '' }}
-
+  # The checks that read only the sources, on a GitHub-hosted runner (the
+  # self-hosted image is not guaranteed to have Python), so that they fail
+  # before the builds.
+  checks:
+    name: Source checks
+    if: github.server_url == 'https://github.com'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
-      - name: Install Node.js and npm
-        if: vars.BUILD_CONTAINER != ''
-        run: |
-          apt-get update
-          apt-get install -y curl git-lfs jq
-          curl -fsSL https://deb.nodesource.com/setup_lts.x | bash -
-          apt-get install -y nodejs
-
-      - name: Setup CUDA environment
-        if: vars.CUDA_COMPUTE_CAP != ''
-        run: |
-          echo "NVIDIA_VISIBLE_DEVICES=all" >> $GITHUB_ENV
-          echo "NVIDIA_DRIVER_CAPABILITIES=compute,utility" >> $GITHUB_ENV
-          echo "CUDA_COMPUTE_CAP=${{ vars.CUDA_COMPUTE_CAP }}" >> $GITHUB_ENV
-          ln -sf /usr/lib/x86_64-linux-gnu/libcudnn.so.9 /usr/lib/x86_64-linux-gnu/libcudnn.so
-
-          # cudarc 0.19.x (pinned via candle 0.9) only knows CUDA up to 13.1 and
-          # panics on newer toolkits ("Unsupported cuda toolkit version"). CUDA
-          # 13.x is ABI back-compatible, so pin cudarc to the highest version it
-          # supports when the installed toolkit is newer. An explicit repo var
-          # (CUDARC_CUDA_VERSION) always wins.
-          CUDARC_MAX_SUPPORTED="13010"
-          if [ -n "${{ vars.CUDARC_CUDA_VERSION }}" ]; then
-            echo "CUDARC_CUDA_VERSION=${{ vars.CUDARC_CUDA_VERSION }}" >> $GITHUB_ENV
-          elif command -v nvcc >/dev/null 2>&1; then
-            CUDA_VER=$(nvcc --version | grep -o 'release [0-9]*\.[0-9]*' | grep -o '[0-9]*\.[0-9]*')
-            CUDA_MAJOR=${CUDA_VER%%.*}
-            CUDA_MINOR=${CUDA_VER##*.}
-            # Match cudarc's own encoding: format!("{major}0{minor}0").
-            CUDA_NUM="${CUDA_MAJOR}0${CUDA_MINOR}0"
-            if [ "$CUDA_NUM" -gt "$CUDARC_MAX_SUPPORTED" ]; then
-              echo "Installed CUDA ${CUDA_VER} exceeds cudarc support; pinning CUDARC_CUDA_VERSION=${CUDARC_MAX_SUPPORTED}"
-              echo "CUDARC_CUDA_VERSION=${CUDARC_MAX_SUPPORTED}" >> $GITHUB_ENV
-            fi
-          fi
-
-      - name: Checkout code
-        uses: actions/checkout@v4
+      # The submodules are path dependencies that cargo metadata reads.
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           submodules: recursive
-          token: ${{ secrets.GITHUB_TOKEN }}
-          fetch-depth: 0
+          persist-credentials: false
 
-      - name: Set up Rust stable
-        uses: dtolnay/rust-toolchain@stable
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+
+      # The manifest declares the ABI version of plugin-variants/; it must be
+      # the one of the jobworkerp-plugin-abi Cargo.lock pins for every build.
+      - name: Check plugin ABI version
+        uses: jobworkerp-rs/jobworkerp-plugin-registry/actions/check-plugin-abi@5a290410f626da122686af08de06d73cc0cba7bf
+        with:
+          definitions: plugin-variants/*.json
+
+      # Catches a registry action pinned by mistake to a commit off the
+      # registry's main. It runs at the pinned commit itself, so it cannot
+      # catch a tampered pin: the review of this repository keeps the pins on
+      # reviewed commits.
+      - name: Check registry action pins
+        uses: jobworkerp-rs/jobworkerp-plugin-registry/actions/check-pinned-actions@5a290410f626da122686af08de06d73cc0cba7bf
+
+  build:
+    name: Build ${{ matrix.name }}
+    if: github.server_url == 'https://github.com'
+    needs: checks
+    runs-on: ${{ matrix.runs_on }}
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # candle's CPU vector kernels (dot products, sums, f16 conversion)
+          # are compiled in only for the CPU features rustc targets, so
+          # x86-64-v3 is set explicitly (the default x86_64 target has no AVX)
+          # and named in the asset. Matrix multiplication (gemm) picks its
+          # kernels at run time either way.
+          # Built on Ubuntu 24.04 like the CUDA plugin, so both Linux plugins
+          # share the glibc 2.39 / libstdc++ 3.4.33 floor.
+          - name: linux-x86_64-cpu
+            runs_on: ubuntu-24.04
+            features: ''
+            lib_ext: so
+            asset_suffix: -x86_64_v3-linux
+            extra_env: MAX_GLIBC=2.39 MAX_GLIBCXX=3.4.33 RUSTFLAGS=-Ctarget-cpu=x86-64-v3
+          # The self-hosted CUDA runner is Ubuntu 24.04 with CUDA 13.0. candle
+          # kernels are embedded as compute_89 PTX, which the driver
+          # JIT-compiles on Ada (sm_89) and newer GPUs; the fused kernel of
+          # qwen3-tts ships as sm_80 PTX (ISA 9.0), within the same floors. CUDARC_CUDA_VERSION only
+          # pins the CUDA API cudarc binds to; the linked library sonames and
+          # the PTX version (hence the driver floor) come from the runner
+          # image's toolkit, so the asset name and the README requirements
+          # must change with that image. cudarc links the CUDA libraries
+          # dynamically; libcuda.so.1 among them proves the CUDA backend is in
+          # the binary.
+          - name: linux-x86_64-cuda
+            runs_on: lookback-linux-cuda
+            features: cuda
+            lib_ext: so
+            asset_suffix: _cuda-x86_64_v3-linux-cuda13.0-cc89
+            extra_env: MAX_GLIBC=2.39 MAX_GLIBCXX=3.4.33 RUSTFLAGS=-Ctarget-cpu=x86-64-v3 CUDA_COMPUTE_CAP=89 CUDARC_CUDA_VERSION=13000 REQUIRED_DEPS=libcuda.so.1
+          # GitHub-hosted Apple Silicon.
+          - name: darwin-arm64-metal
+            runs_on: macos-15
+            features: metal
+            lib_ext: dylib
+            asset_suffix: _metal-aarch64-darwin
+            extra_env: MACOSX_DEPLOYMENT_TARGET=14.0
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Export platform settings
+        env:
+          EXTRA_ENV: ${{ matrix.extra_env }}
+        run: |
+          for kv in ${EXTRA_ENV}; do
+            echo "${kv}" >>"${GITHUB_ENV}"
+          done
 
       - name: Install protoc
-        if: vars.BUILD_CONTAINER == ''
-        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+        uses: sutr-app/portable-binary-release/install-protoc@5d418450aa2aabbdf39c21e44c5696bc695ab594 # v1.0.2
 
-      - name: Cache cargo registry
-        uses: actions/cache@v4
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
-          path: ~/.cargo/registry
-          key: ${{ runner.os }}-cargo-registry-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-cargo-registry-
+          toolchain: stable
 
-      - name: Cache cargo git
-        uses: actions/cache@v4
-        with:
-          path: ~/.cargo/git
-          key: ${{ runner.os }}-cargo-git-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-cargo-git-
-
-      - name: Cache target directory
-        uses: actions/cache@v4
-        with:
-          path: target
-          key: ${{ runner.os }}-target-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-target-
-
-      - name: Build
-        run: cargo build --release --no-default-features --features ${{ vars.CARGO_FEATURES || 'cpu' }}
-
-      - name: Run tests
+      # No Rust cache: GitHub scopes caches to the ref, and a tag-only
+      # workflow can never restore what a previous tag saved, so it would only
+      # spend runner time uploading target/.
+      - name: Show build environment
+        env:
+          EXTRA_ENV: ${{ matrix.extra_env }}
         run: |
-          cargo test --release --no-default-features --features ${{ vars.CARGO_FEATURES || 'cpu' }} -- --test-threads=1
-
-      - name: Generate tag
-        id: tag
-        run: |
-          TAG_VERSION=$(git show --no-patch --no-notes --pretty='%ci' HEAD | sed -e 's/^\([0-9]\+\)\-\([0-9]\+\)\-\([0-9]\+\)\s\([0-9]\+\):\([0-9]\+\):\([0-9]\+\).*$/\1\2\3_\4\5\6/')
-          echo "tag=$TAG_VERSION" >> $GITHUB_OUTPUT
-          echo "Generated tag: $TAG_VERSION"
-
-      - name: Prepare artifacts
-        run: |
-          SUFFIX="${{ vars.ASSET_SUFFIX }}"
-          ARCH=$(uname -m)
-          OS=$(uname -s | tr '[:upper:]' '[:lower:]')
-          CUDA_CC="${{ vars.CUDA_COMPUTE_CAP }}"
-
-          PLATFORM="${ARCH}-${OS}"
-          if [ -n "$CUDA_CC" ]; then
-            CUDA_VER=$(nvcc --version | grep -o 'release [0-9]*\.[0-9]*' | grep -o '[0-9]*\.[0-9]*')
-            echo "Detected CUDA version: ${CUDA_VER}"
-            PLATFORM="${PLATFORM}-cuda${CUDA_VER}-cc${CUDA_CC}"
-          fi
-
-          mkdir -p artifacts
-          LIBS=$(cargo metadata --no-deps --format-version=1 \
-            | jq -r '.packages[].targets[] | select(.kind[] == "cdylib" or .kind[] == "dylib") | .name' \
-            | sed 's/-/_/g')
-          for name in $LIBS; do
-            f="target/release/lib${name}.so"
-            if [ ! -f "$f" ]; then
-              echo "ERROR: expected $f not found"
-              exit 1
-            fi
-            dest="artifacts/${name}${SUFFIX}-${PLATFORM}.so.xz"
-            xz -c -9 "$f" > "$dest"
-            echo "Compressed: $f -> $dest ($(stat -c%s "$dest" 2>/dev/null || stat -f%z "$dest") bytes)"
-          done
-
-      - name: Publish to GitHub Release
-        run: |
-          TAG="${{ steps.tag.outputs.tag }}"
-          REPO="${{ vars.GH_RELEASE_REPO || github.repository }}"
-          TOKEN="${{ secrets.GH_RELEASE_TOKEN || secrets.GITHUB_TOKEN }}"
-          API="https://api.github.com/repos/${REPO}"
-          AUTH="Authorization: token ${TOKEN}"
-
-          # Create release (target_commitish=main so tag is created on remote)
-          echo "Creating release for tag: ${TAG} on repo: ${REPO}"
-          CREATE_RESP=$(curl -s -w "\n%{http_code}" -X POST "${API}/releases" \
-            -H "${AUTH}" \
-            -H "Content-Type: application/json" \
-            -d "{\"tag_name\":\"${TAG}\",\"name\":\"${TAG}\",\"body\":\"Build ${TAG}\",\"target_commitish\":\"main\"}")
-          CREATE_HTTP=$(echo "$CREATE_RESP" | tail -1)
-          CREATE_BODY=$(echo "$CREATE_RESP" | sed '$d')
-          echo "Create release HTTP status: $CREATE_HTTP"
-          if [ "$CREATE_HTTP" = "201" ]; then
-            echo "Release created successfully"
-          elif [ "$CREATE_HTTP" = "422" ]; then
-            echo "Release already exists, continuing..."
+          uname -a
+          if [ "$(uname -s)" = Darwin ]; then
+            sw_vers
+            xcrun --show-sdk-version || true
           else
-            echo "Unexpected response: $CREATE_BODY"
+            grep -E '^(NAME|VERSION)=' /etc/os-release
+            ldd --version | head -n 1
           fi
+          rustc --version --verbose
+          "${PROTOC}" --version
+          if command -v nvcc >/dev/null; then nvcc --version | tail -n 2; fi
+          df -h .
+          echo "platform settings: ${EXTRA_ENV}"
 
-          # Get release ID
-          GET_RESP=$(curl -s -w "\n%{http_code}" "${API}/releases/tags/${TAG}" -H "${AUTH}")
-          GET_HTTP=$(echo "$GET_RESP" | tail -1)
-          GET_BODY=$(echo "$GET_RESP" | sed '$d')
-          if [ "$GET_HTTP" != "200" ]; then
-            echo "ERROR: Could not find release for tag ${TAG} (HTTP ${GET_HTTP})"
-            echo "$GET_BODY"
-            exit 1
-          fi
-          RELEASE_ID=$(echo "$GET_BODY" | grep -o '"id" *: *[0-9]*' | head -1 | grep -o '[0-9]*')
-          echo "Release ID: $RELEASE_ID"
-
-          # Upload assets
-          UPLOAD_URL="https://uploads.github.com/repos/${REPO}/releases/${RELEASE_ID}/assets"
-          echo "Upload URL: ${UPLOAD_URL}"
-          echo "Artifacts to upload:"
-          ls -lh artifacts/*.so.xz
-
-          for f in artifacts/*.so.xz; do
-            filename=$(basename "$f")
-            filesize=$(stat -c%s "$f" 2>/dev/null || stat -f%z "$f")
-            echo "Processing: $filename (${filesize} bytes)"
-
-            # Delete existing asset if present
-            echo "Checking for existing asset..."
-            ASSETS_JSON=$(curl -s --max-time 30 "${API}/releases/${RELEASE_ID}/assets" -H "${AUTH}")
-            ASSET_ID=$(echo "$ASSETS_JSON" | grep -B2 "\"name\" *: *\"${filename}\"" | grep -o '"id" *: *[0-9]*' | grep -o '[0-9]*' || true)
-            if [ -n "$ASSET_ID" ]; then
-              curl -s --max-time 30 -X DELETE "${API}/releases/assets/${ASSET_ID}" -H "${AUTH}"
-              echo "Deleted existing asset: $filename (ID: $ASSET_ID)"
-            else
-              echo "No existing asset found"
-            fi
-
-            # Upload (with extended timeout for large files)
-            echo "Uploading $filename..."
-            UPLOAD_HTTP=$(curl -s -o /tmp/upload_resp.json -w "%{http_code}" \
-              --max-time 600 \
-              -X POST "${UPLOAD_URL}?name=${filename}" \
-              -H "${AUTH}" \
-              -H "Content-Type: application/octet-stream" \
-              --data-binary "@${f}")
-            echo "Upload HTTP status: $UPLOAD_HTTP"
-            if [ "$UPLOAD_HTTP" = "201" ]; then
-              echo "Uploaded: $filename"
-            else
-              echo "ERROR: Failed to upload $filename (HTTP ${UPLOAD_HTTP})"
-              cat /tmp/upload_resp.json 2>/dev/null || true
-              exit 1
-            fi
+      - name: Build plugins
+        env:
+          FEATURES: ${{ matrix.features }}
+        run: |
+          packages=()
+          for plugin in ${PLUGINS}; do
+            packages+=(-p "${plugin%%:*}")
           done
+          cargo build --release --locked --lib "${packages[@]}" ${FEATURES:+--features "${FEATURES}"}
+
+      # Compressed in the publish job: neither macOS nor the self-hosted
+      # runner image is guaranteed to ship xz.
+      - name: Stage plugins under their release names
+        id: staged
+        env:
+          LIB_EXT: ${{ matrix.lib_ext }}
+          ASSET_SUFFIX: ${{ matrix.asset_suffix }}
+        run: |
+          mkdir -p dist
+          echo 'files<<EOF' >>"${GITHUB_OUTPUT}"
+          for plugin in ${PLUGINS}; do
+            lib=${plugin#*:}
+            staged="dist/${lib}${ASSET_SUFFIX}.${LIB_EXT}"
+            cp "target/release/lib${lib}.${LIB_EXT}" "${staged}"
+            echo "${staged}" >>"${GITHUB_OUTPUT}"
+          done
+          echo EOF >>"${GITHUB_OUTPUT}"
+          ls -l dist
+
+      # What makes a plugin unusable on the user's machine: the FFI entry
+      # points the jobworkerp loader resolves, the platform floors set by
+      # extra_env, and dynamic dependencies the release must not carry (the
+      # plugin makes no TLS connection, cuDNN / NCCL are unused; the CUDA
+      # libraries cudarc links dynamically stay allowed, and libcuda.so.1 is
+      # required on the CUDA build).
+      - name: Verify plugins
+        uses: sutr-app/portable-binary-release/verify-binary@5d418450aa2aabbdf39c21e44c5696bc695ab594 # v1.0.2
+        with:
+          files: ${{ steps.staged.outputs.files }}
+          kind: shared-library
+          max-glibc: ${{ env.MAX_GLIBC }}
+          max-glibcxx: ${{ env.MAX_GLIBCXX }}
+          macos-deployment-target: ${{ env.MACOSX_DEPLOYMENT_TARGET }}
+          required-symbols: load_multi_method_plugin_v2 free_multi_method_plugin_v2
+          forbidden-deps: 'libssl* libcrypto* libcudnn* libnccl*'
+          required-deps: ${{ env.REQUIRED_DEPS }}
+
+      # jobworkerp falls back to the V1 and legacy entry points, which are
+      # undefined behaviour across separately built binaries.
+      - name: Check plugin entry points
+        uses: jobworkerp-rs/jobworkerp-plugin-registry/actions/check-plugin-exports@5a290410f626da122686af08de06d73cc0cba7bf
+        with:
+          files: ${{ steps.staged.outputs.files }}
+
+      # Stored uncompressed: the publish job compresses with xz anyway.
+      - name: Upload build artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.name }}
+          path: dist/
+          if-no-files-found: error
+          compression-level: 0
+
+  # Runs on a GitHub-hosted runner: the only job holding a write token, and
+  # the one that signs the provenance of what the build jobs produced.
+  publish:
+    name: Publish GitHub Release
+    if: github.server_url == 'https://github.com'
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+
+      # The manifest records the SHA-256 and size of the uncompressed
+      # libraries, so it is written before compressing, outside dist/.
+      - name: Write the plugin manifests
+        uses: jobworkerp-rs/jobworkerp-plugin-registry/actions/plugin-manifest@5a290410f626da122686af08de06d73cc0cba7bf
+        with:
+          definitions: plugin-variants/*.json
+          tag: ${{ github.ref_name }}
+          dist: dist
+          output-dir: ${{ runner.temp }}/manifests
+
+      - name: Compress plugins, add the manifests, write checksums and release notes
+        run: |
+          df -h .
+          ls -l dist
+          xz -9 -T0 dist/*
+          cp "${RUNNER_TEMP}/manifests/"jobworkerp-plugin.*.json dist/
+          (cd dist && sha256sum -- *.xz jobworkerp-plugin.*.json >SHA256SUMS && cat SHA256SUMS)
+          # The release sync commit lists the changes since the previous release.
+          git log -1 --format=%B >release-notes.md
+          cat release-notes.md
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/*.xz
+            dist/jobworkerp-plugin.*.json
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: ${{ github.ref_name }}
+          body_path: release-notes.md
+          fail_on_unmatched_files: true
+          files: |
+            dist/*.xz
+            dist/jobworkerp-plugin.*.json
+            dist/SHA256SUMS

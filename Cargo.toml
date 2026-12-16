@@ -1,6 +1,8 @@
 [package]
 name = "qwen3-tts-runner"
 version = "0.1.0"
+license = "MIT"
+repository = "https://github.com/jobworkerp-rs/qwen3-tts-runner"
 edition = "2024"
 
 [lib]
@@ -25,7 +27,7 @@ cli = ["dep:clap", "dep:tracing-subscriber", "dep:command-utils", "dep:dotenvy"]
 # which we protobuf-encode into the V2 `Vec<u8>` schema map.
 jobworkerp-client = { git = "https://github.com/sutr-app/jobworkerp-client-rs.git", branch = "main" }
 # V2 plugin ABI: `PluginV2` trait, `CancelToken`, `HighLevelSink`, `register_plugin_v2!`.
-jobworkerp-plugin-abi = { git = "https://gitea.sutr.app/jobworkerp-rs/jobworkerp-rs.git", branch = "main", package = "jobworkerp-plugin-abi" }
+jobworkerp-plugin-abi = { git = "https://github.com/jobworkerp-rs/jobworkerp-rs.git", branch = "main", package = "jobworkerp-plugin-abi" }
 command-utils = { git = "https://github.com/sutr-app/command-utils.git", branch = "main", optional = true }
 qwen3-tts = { path = "qwen3-tts-rs" }
 prost = "0.14"

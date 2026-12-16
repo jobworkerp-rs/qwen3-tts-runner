@@ -2208,7 +2208,7 @@ dependencies = [
  "command-utils",
  "dotenvy",
  "futures",
- "jobworkerp-plugin-abi 0.1.0 (git+https://github.com/jobworkerp-rs/jobworkerp-rs.git?branch=main)",
+ "jobworkerp-plugin-abi",
  "memory-utils",
  "once_cell",
  "opentelemetry",
@@ -2238,41 +2238,16 @@ dependencies = [
 [[package]]
 name = "jobworkerp-plugin-abi"
 version = "0.1.0"
-source = "git+https://gitea.sutr.app/jobworkerp-rs/jobworkerp-rs.git?branch=main#9970f838985d401c6cc1d3fad5d10b183de9e61e"
-dependencies = [
- "async-ffi",
- "async-trait",
- "futures",
- "jobworkerp-plugin-abi-macros 0.1.0 (git+https://gitea.sutr.app/jobworkerp-rs/jobworkerp-rs.git?branch=main)",
- "libloading 0.9.0",
- "prost",
- "tokio",
- "tokio-util",
-]
-
-[[package]]
-name = "jobworkerp-plugin-abi"
-version = "0.1.0"
 source = "git+https://github.com/jobworkerp-rs/jobworkerp-rs.git?branch=main#9970f838985d401c6cc1d3fad5d10b183de9e61e"
 dependencies = [
  "async-ffi",
  "async-trait",
  "futures",
- "jobworkerp-plugin-abi-macros 0.1.0 (git+https://github.com/jobworkerp-rs/jobworkerp-rs.git?branch=main)",
+ "jobworkerp-plugin-abi-macros",
  "libloading 0.9.0",
  "prost",
  "tokio",
  "tokio-util",
-]
-
-[[package]]
-name = "jobworkerp-plugin-abi-macros"
-version = "0.1.0"
-source = "git+https://gitea.sutr.app/jobworkerp-rs/jobworkerp-rs.git?branch=main#9970f838985d401c6cc1d3fad5d10b183de9e61e"
-dependencies = [
- "proc-macro2",
- "quote 1.0.47",
- "syn 2.0.119",
 ]
 
 [[package]]
@@ -3401,7 +3376,7 @@ dependencies = [
  "dotenvy",
  "hound",
  "jobworkerp-client",
- "jobworkerp-plugin-abi 0.1.0 (git+https://gitea.sutr.app/jobworkerp-rs/jobworkerp-rs.git?branch=main)",
+ "jobworkerp-plugin-abi",
  "prost",
  "prost-build",
  "qwen3-tts",

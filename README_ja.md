@@ -40,7 +40,7 @@ cargo build --release --features metal --no-default-features
 > CUDARC_CUDA_VERSION=13010 cargo build --release --features flash-attn --no-default-features
 > ```
 >
-> CI（`.github/workflows/`）はインストール済み CUDA バージョンを検出し、上限を超える場合は自動でこの値を設定します。
+> リリースのビルドは、使う CUDA ツールキットに合わせてこの変数を明示しています（`.github/workflows/release.yml`）。
 
 ## JobWorkerP プラグインとしての使い方
 
@@ -220,6 +220,24 @@ cargo test --release
 # 統合テスト（モデル必要）
 QWEN3_TTS_MODEL_PATH=/path/to/model cargo test --release -- --ignored
 ```
+
+## 配布について
+
+- ビルド済みのプラグインを、`SHA256SUMS` とビルドの provenance attestation とともに [GitHub Releases](https://github.com/jobworkerp-rs/qwen3-tts-runner/releases) に添付しています。`xz -d` で展開してからプラグインディレクトリに配置してください。
+
+  | 成果物 | 動作要件 |
+  |---|---|
+  | `qwen3_tts_runner-x86_64_v3-linux.so.xz` | x86-64-v3 の CPU（AVX2 / FMA / F16C / BMI2、Haswell 以降）、glibc 2.39 / libstdc++（GLIBCXX 3.4.33）以上（Ubuntu 24.04 / Debian 13 以降） |
+  | `qwen3_tts_runner_cuda-x86_64_v3-linux-cuda13.0-cc89.so.xz` | CPU 版の要件に加え、compute capability 8.9 以上の NVIDIA GPU、ドライバ R580 以上、CUDA 13 のランタイムライブラリ（`libcudart.so.13` / `libcublas.so.13` とそれが使う `libcublasLt.so.13` / `libcurand.so.10`）。カーネルは PTX で同梱され、初回のロード時にドライバが JIT コンパイルします。Flash Attention は含みません。使う場合は `--features flash-attn` でソースからビルドしてください |
+  | `qwen3_tts_runner_metal-aarch64-darwin.dylib.xz` | Apple Silicon、macOS 14 以降。ad-hoc 署名のみのため、ブラウザで取得したファイルは読み込みを拒否されることがあります（`curl` で取得するか、`xattr -d com.apple.quarantine` で属性を外してください） |
+- CPU 版と CUDA 版はプラグイン名が同じなので、1 つのホストにはどちらか一方だけを配置します。
+- 各リリースには、[jobworkerp のプラグインのレジストリ](https://github.com/jobworkerp-rs/jobworkerp-plugin-registry)向けの manifest（`jobworkerp-plugin.qwen3-tts.json`）も添付しています。定義は `plugin-variants/qwen3-tts.json` です。
+
+  | レジストリの id | runner 名 | variant |
+  |---|---|---|
+  | `qwen3-tts` | `Qwen3TtsRunner` | `cpu-v3`、`cuda13.0-cc89`、`metal` |
+
+  レジストリにはまだ x86-64-v3 の要件を表す項目がないため、jobworkerp-conductor はこれを確かめません。`cpu-v3` と `cuda13.0-cc89` は x86-64-v3 の CPU のホストにだけインストールしてください。
 
 ## ライセンス
 

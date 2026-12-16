@@ -228,16 +228,14 @@ pub fn encode_tts_result(audio: &AudioBuffer) -> Vec<u8> {
 
 /// Decode raw f32le audio_data bytes back into a Vec<f32>.
 pub fn decode_audio_samples(audio_data: &[u8]) -> Result<Vec<f32>> {
-    if !audio_data.len().is_multiple_of(4) {
+    let (samples, rest) = audio_data.as_chunks::<4>();
+    if !rest.is_empty() {
         anyhow::bail!(
             "audio_data length {} is not a multiple of 4",
             audio_data.len()
         );
     }
-    Ok(audio_data
-        .chunks_exact(4)
-        .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
-        .collect())
+    Ok(samples.iter().copied().map(f32::from_le_bytes).collect())
 }
 
 // --- Crossfade ---
@@ -408,6 +406,25 @@ mod tests {
         assert_eq!(restored.len(), samples.len());
         for (a, b) in samples.iter().zip(restored.iter()) {
             assert_eq!(a, b, "raw f32 roundtrip must be lossless");
+        }
+    }
+
+    #[test]
+    fn test_decode_audio_samples_little_endian() {
+        let bytes = [0.5f32.to_le_bytes(), (-1.0f32).to_le_bytes()].concat();
+        assert_eq!(decode_audio_samples(&bytes).unwrap(), vec![0.5, -1.0]);
+    }
+
+    #[test]
+    fn test_decode_audio_samples_empty() {
+        assert!(decode_audio_samples(&[]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_decode_audio_samples_rejects_partial_sample() {
+        for len in [1, 3, 5, 7] {
+            let err = decode_audio_samples(&vec![0u8; len]).unwrap_err();
+            assert!(err.to_string().contains("not a multiple of 4"), "{err}");
         }
     }
 
