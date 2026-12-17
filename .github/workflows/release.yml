@@ -65,7 +65,7 @@ jobs:
       # The manifest declares the ABI version of plugin-variants/; it must be
       # the one of the jobworkerp-plugin-abi Cargo.lock pins for every build.
       - name: Check plugin ABI version
-        uses: jobworkerp-rs/jobworkerp-plugin-registry/actions/check-plugin-abi@5a290410f626da122686af08de06d73cc0cba7bf
+        uses: jobworkerp-rs/jobworkerp-plugin-registry/actions/check-plugin-abi@8274959061c7631309d1ac6dbed28bea96cc73aa
         with:
           definitions: plugin-variants/*.json
 
@@ -74,7 +74,7 @@ jobs:
       # catch a tampered pin: the review of this repository keeps the pins on
       # reviewed commits.
       - name: Check registry action pins
-        uses: jobworkerp-rs/jobworkerp-plugin-registry/actions/check-pinned-actions@5a290410f626da122686af08de06d73cc0cba7bf
+        uses: jobworkerp-rs/jobworkerp-plugin-registry/actions/check-pinned-actions@8274959061c7631309d1ac6dbed28bea96cc73aa
 
   build:
     name: Build ${{ matrix.name }}
@@ -216,7 +216,7 @@ jobs:
       # jobworkerp falls back to the V1 and legacy entry points, which are
       # undefined behaviour across separately built binaries.
       - name: Check plugin entry points
-        uses: jobworkerp-rs/jobworkerp-plugin-registry/actions/check-plugin-exports@5a290410f626da122686af08de06d73cc0cba7bf
+        uses: jobworkerp-rs/jobworkerp-plugin-registry/actions/check-plugin-exports@8274959061c7631309d1ac6dbed28bea96cc73aa
         with:
           files: ${{ steps.staged.outputs.files }}
 
@@ -256,7 +256,7 @@ jobs:
       # The manifest records the SHA-256 and size of the uncompressed
       # libraries, so it is written before compressing, outside dist/.
       - name: Write the plugin manifests
-        uses: jobworkerp-rs/jobworkerp-plugin-registry/actions/plugin-manifest@5a290410f626da122686af08de06d73cc0cba7bf
+        uses: jobworkerp-rs/jobworkerp-plugin-registry/actions/plugin-manifest@8274959061c7631309d1ac6dbed28bea96cc73aa
         with:
           definitions: plugin-variants/*.json
           tag: ${{ github.ref_name }}

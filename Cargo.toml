@@ -1,6 +1,6 @@
 [package]
 name = "qwen3-tts-runner"
-version = "0.1.0"
+version = "0.1.1"
 license = "MIT"
 repository = "https://github.com/jobworkerp-rs/qwen3-tts-runner"
 edition = "2024"
